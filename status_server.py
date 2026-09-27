@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""SparkPulse status endpoint for the DGX Spark (GB10).
+
+Serves GET /status.json matching the SparkPulse Android contract
+(single source of truth, see JAG-16):
+
+{
+  "ts": <unix seconds>,
+  "host": "<hostname>",
+  "gpu": {"util": %, "temp": C, "power_w": W, "total_w": W},
+  "memory": {
+    "unified_used_gb": ..., "unified_total_gb": ...,
+    "ram_used_gb": ..., "ram_total_gb": ...,
+    "vram_used_gb": ...
+  },
+  "model": {"loaded": bool, "name": str, "vram_gb": ..., "pid": ...},
+  "top_procs": [{"pid": ..., "name": str, "mem_gb": ...}],
+  "uptime_s": ...
+}
+
+Missing/unsupported fields are emitted as null (the app tolerates nulls).
+Binds to the DGX Tailscale IP on port 8787 (the Hermes dashboard owns
+127.0.0.1:8787, so we cannot bind 0.0.0.0:8787).
+"""
+
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import psutil
+
+HOST = "100.64.0.1"  # DGX Tailscale IP (reachable from the phone)
+PORT = 8787
+
+
+def _gb(bytes_: float) -> float:
+    return round(bytes_ / (1024 ** 3), 2)
+
+
+def _nvidia_gpu_row():
+    """Return dict from nvidia-smi or None if unavailable."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        parts = [p.strip() for p in out.split(",")]
+        if len(parts) != 4:
+            return None
+        util, temp, power, total = parts
+        return {
+            "util": float(util) if util not in ("N/A", "[N/A]", "") else None,
+            "temp": float(temp) if temp not in ("N/A", "[N/A]", "") else None,
+            "power_w": float(power) if power not in ("N/A", "[N/A]", "") else None,
+            "total_w": float(total) if total not in ("N/A", "[N/A]", "") else None,
+        }
+    except Exception:
+        return None
+
+
+def _gpu_apps():
+    """[(pid, name, used_miB)] from nvidia-smi compute-apps, best effort."""
+    apps = []
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) != 3:
+                continue
+            pid_s, name, miB_s = parts
+            try:
+                apps.append((int(pid_s), name, float(miB_s)))
+            except ValueError:
+                pass
+    except Exception:
+        pass
+    return apps
+
+
+def _model_info():
+    """Detect the loaded llama-server model from processes + GPU apps."""
+    gpu_by_pid = {pid: used_mib for pid, _, used_mib in _gpu_apps()}
+    best = None  # (pid, name, vram_mib, model_name)
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if "llama-server" not in name and "llama_server" not in name:
+                continue
+            pid = proc.info["pid"]
+            vram = gpu_by_pid.get(pid, 0.0)
+            cmdline = proc.info.get("cmdline") or []
+            model_name = None
+            if "--model" in cmdline:
+                idx = cmdline.index("--model")
+                if idx + 1 < len(cmdline):
+                    model_name = os.path.basename(cmdline[idx + 1])
+            if best is None or vram > best[2]:
+                best = (pid, proc.info["name"], vram, model_name)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if best is None:
+        return {"loaded": False, "name": None, "vram_gb": None, "pid": None}
+    pid, name, vram_mib, model_name = best
+    return {
+        "loaded": True,
+        "name": model_name,
+        "vram_gb": round(vram_mib / 1024.0, 2),
+        "pid": pid,
+    }
+
+
+def _top_procs(limit=3):
+    out = []
+    seen = set()
+    for proc in sorted(
+        psutil.process_iter(["pid", "name", "memory_info"]),
+        key=lambda p: (p.info["memory_info"].rss if p.info["memory_info"] else 0),
+        reverse=True,
+    ):
+        try:
+            info = proc.info
+            if info["memory_info"] is None:
+                continue
+            pid = info["pid"]
+            if pid in seen:
+                continue
+            seen.add(pid)
+            out.append(
+                {
+                    "pid": pid,
+                    "name": (info["name"] or "?"),
+                    "mem_gb": _gb(info["memory_info"].rss),
+                }
+            )
+            if len(out) >= limit:
+                break
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return out
+
+
+def build_payload():
+    gpu = _nvidia_gpu_row() or {}
+    vm = psutil.virtual_memory()
+    gpu_apps = _gpu_apps()
+    vram_used_gb = round(sum(mib for _, _, mib in gpu_apps) / 1024.0, 2)
+    model = _model_info()
+
+    # On GB10 the system RAM is the unified memory; nvidia-smi reports N/A
+    # for FB memory on this driver, so unified is derived from psutil.
+    ram_total_gb = _gb(vm.total)
+    ram_used_gb = _gb(vm.used)
+
+    try:
+        with open("/proc/uptime") as f:
+            uptime_s = float(f.readline().split()[0])
+    except Exception:
+        uptime_s = round(time.time() - psutil.boot_time())
+
+    return {
+        "ts": round(time.time()),
+        "host": socket.gethostname(),
+        "gpu": {
+            "util": gpu.get("util"),
+            "temp": gpu.get("temp"),
+            "power_w": gpu.get("power_w"),
+            "total_w": gpu.get("total_w"),
+        },
+        "memory": {
+            "unified_used_gb": ram_used_gb,
+            "unified_total_gb": ram_total_gb,
+            "ram_used_gb": ram_used_gb,
+            "ram_total_gb": ram_total_gb,
+            "vram_used_gb": vram_used_gb,
+        },
+        "model": model,
+        "top_procs": _top_procs(3),
+        "uptime_s": round(uptime_s),
+    }
+
+
+MODELS_INI = "/home/user/Programs/llama_cp/config/models.ini"
+ROUTER_BASE = "http://127.0.0.1:8080"
+
+MAX_HISTORY = 3600  # 1 sample/s -> 1 hour of telemetry in memory
+history_buffer = []
+history_lock = threading.Lock()
+model_switch_lock = threading.Lock()
+
+
+def _load_models_ini():
+    """Alias = section names of config/models.ini (skip the [*] defaults)."""
+    aliases = []
+    try:
+        with open(MODELS_INI, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    name = line[1:-1].strip()
+                    if name and name != "*":
+                        aliases.append(name)
+    except Exception:
+        pass
+    return aliases
+
+
+def _router_models():
+    """[{alias, status}] from the llama.cpp router on :8080; [] on failure."""
+    try:
+        with urllib.request.urlopen(ROUTER_BASE + "/v1/models", timeout=4) as r:
+            data = json.loads(r.read().decode("utf-8") or "{}")
+        out = []
+        for m in data.get("data", []):
+            alias = m.get("id")
+            if not alias:
+                continue
+            status = (m.get("status") or {}).get("value", "unknown")
+            out.append({"alias": alias, "status": status})
+        return out
+    except Exception:
+        return []
+
+
+def _get_model_status():
+    """App contract: {\"models\": [{alias, loaded, status}]} (status loaded|unloaded)."""
+    result = []
+    for item in _router_models():
+        alias = item["alias"]
+        loaded = item["status"] == "loaded"
+        result.append({
+            "alias": alias,
+            "loaded": loaded,
+            # anything not loaded maps to "unloaded" so the app keeps the row
+            "status": "loaded" if loaded else "unloaded",
+        })
+    return {"models": result, "ts": round(time.time())}
+
+
+def _switch_model(alias):
+    """Fire-and-forget switch on the router (automatic on the model field).
+
+    Returns True when accepted; the actual router request runs in a daemon
+    thread and model_switch_lock is held until the load completes so
+    concurrent switches are rejected by do_POST (429).
+    """
+    if not model_switch_lock.acquire(blocking=False):
+        return False
+
+    def _do():
+        try:
+            payload = json.dumps({"model": alias, "max_tokens": 1}).encode("utf-8")
+            req = urllib.request.Request(
+                ROUTER_BASE + "/v1/chat/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            # The router may take ~60s+ to load a big model: generous timeout.
+            urllib.request.urlopen(req, timeout=300).read()
+        except Exception:
+            pass
+        finally:
+            model_switch_lock.release()
+
+    threading.Thread(target=_do, daemon=True).start()
+    return True
+
+
+def _update_history():
+    """Append one telemetry sample to the ring buffer (1/s)."""
+    try:
+        p = build_payload()
+        sample = {
+            "ts": p.get("ts"),
+            "gpu": {
+                "util": (p.get("gpu") or {}).get("util"),
+                "temp": (p.get("gpu") or {}).get("temp"),
+                "power_w": (p.get("gpu") or {}).get("power_w"),
+            },
+            "memory": {"unified_used_gb": (p.get("memory") or {}).get("unified_used_gb")},
+        }
+        with history_lock:
+            history_buffer.append(sample)
+            if len(history_buffer) > MAX_HISTORY:
+                del history_buffer[: len(history_buffer) - MAX_HISTORY]
+    except Exception:
+        pass
+
+
+def _history_loop():
+    while True:
+        _update_history()
+        time.sleep(1)
+
+
+class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/status.json":
+            body = json.dumps(build_payload(), indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/models":
+            models = _get_model_status()
+            body = json.dumps(models, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/history":
+            window_s = int(self.path.split("?window_s=")[1]) if "?window_s=" in self.path else 300
+            with history_lock:
+                samples = min(window_s, len(history_buffer))
+                history = history_buffer[-samples:]
+            body = json.dumps(history, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/api/commands":
+            content_length = int(self.headers["Content-Length"])
+            post_data = self.rfile.read(content_length)
+            try:
+                data = json.loads(post_data.decode("utf-8"))
+                if data.get("action") == "switch_model" and "model" in data:
+                    alias = data["model"]
+                    valid_aliases = _load_models_ini()
+                    if alias not in valid_aliases:
+                        self.send_response(400, "Invalid model alias")
+                        self.end_headers()
+                        return
+                    if model_switch_lock.locked():
+                        self.send_response(429, "Another switch is in progress")
+                        self.end_headers()
+                        return
+                    accepted = _switch_model(alias)
+                    if accepted:
+                        self.send_response(200, "OK")
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"accepted": True}).encode("utf-8"))
+                    else:
+                        self.send_response(409, "Model switch failed")
+                        self.end_headers()
+                else:
+                    self.send_response(400, "Invalid command")
+                    self.end_headers()
+            except json.JSONDecodeError:
+                self.send_response(400, "Invalid JSON")
+                self.end_headers()
+        else:
+            self.send_error(404)
+
+    def log_message(self, fmt, *args):  # keep stdout clean
+        pass
+
+
+# Start history update thread (1 sample/second, ring buffer MAX_HISTORY)
+threading.Thread(target=_history_loop, daemon=True).start()
+
+if __name__ == "__main__":
+    import http.server
+    server = http.server.HTTPServer((HOST, PORT), Handler)
+    server.serve_forever()
