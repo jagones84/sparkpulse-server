@@ -132,12 +132,12 @@ def _top_procs(limit=3):
     seen = set()
     for proc in sorted(
         psutil.process_iter(["pid", "name", "memory_info"]),
-        key=lambda p: (p.info["memory_info"].rss if p.info["memory_info"] else 0),
+        key=lambda p: (p.info.get("memory_info").rss if p.info.get("memory_info") else 0),
         reverse=True,
     ):
         try:
             info = proc.info
-            if info["memory_info"] is None:
+            if info.get("memory_info") is None:
                 continue
             pid = info["pid"]
             if pid in seen:
@@ -147,7 +147,7 @@ def _top_procs(limit=3):
                 {
                     "pid": pid,
                     "name": (info["name"] or "?"),
-                    "mem_gb": _gb(info["memory_info"].rss),
+                    "mem_gb": _gb(info.get("memory_info").rss),
                 }
             )
             if len(out) >= limit:
