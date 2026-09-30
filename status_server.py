@@ -381,11 +381,24 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep stdout clean
         pass
 
+    def setup(self):
+        super().setup()
+        # Bound every connection so a dead half-open socket cannot hold a
+        # handler thread forever.
+        try:
+            self.connection.settimeout(15)
+        except Exception:
+            pass
+
 
 # Start history update thread (1 sample/second, ring buffer MAX_HISTORY)
 threading.Thread(target=_history_loop, daemon=True).start()
 
 if __name__ == "__main__":
     import http.server
-    server = http.server.HTTPServer((HOST, PORT), Handler)
+    # ThreadingHTTPServer: a single stuck/slow client (or a blocked psutil scan)
+    # must never freeze the whole monitoring endpoint again. A previous
+    # single-threaded run hung for ~24h and made SparkPulse report OFFLINE.
+    server = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
     server.serve_forever()
