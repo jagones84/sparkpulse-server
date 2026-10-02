@@ -19,8 +19,8 @@ Serves GET /status.json matching the SparkPulse Android contract
 }
 
 Missing/unsupported fields are emitted as null (the app tolerates nulls).
-Binds to the DGX Tailscale IP on port 8787 (the Hermes dashboard owns
-127.0.0.1:8787, so we cannot bind 0.0.0.0:8787).
+Binds to the host in `SPARKPULSE_HOST` on port 8787 (set it to the DGX's
+reachable address, e.g. its Tailscale IP; default is loopback only).
 """
 
 import json
@@ -34,8 +34,12 @@ import urllib.request
 
 import psutil
 
-HOST = "100.64.0.1"  # DGX Tailscale IP (reachable from the phone)
-PORT = 8787
+# JAG-127: the bind host is personal network data — never hardcode it. Set
+# SPARKPULSE_HOST to the DGX's reachable address (e.g. its Tailscale IP);
+# default binds loopback only. (0.0.0.0:8787 may clash with a dashboard on
+# 127.0.0.1:8787, so we do not default to it.)
+HOST = os.environ.get("SPARKPULSE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("SPARKPULSE_PORT", "8787"))
 
 
 def _gb(bytes_: float) -> float:
