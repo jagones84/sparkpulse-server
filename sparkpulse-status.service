@@ -5,8 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=SPARKPULSE_HOST=100.64.0.1
-Environment=SPARKPULSE_PORT=8787
 ExecStart=/usr/bin/python3 %h/Repositories/MyRepos/sparkpulse-server/status_server.py
 Restart=on-failure
 RestartSec=5

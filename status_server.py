@@ -38,8 +38,55 @@ import psutil
 # SPARKPULSE_HOST to the DGX's reachable address (e.g. its Tailscale IP);
 # default binds loopback only. (0.0.0.0:8787 may clash with a dashboard on
 # 127.0.0.1:8787, so we do not default to it.)
-HOST = os.environ.get("SPARKPULSE_HOST", "127.0.0.1")
-PORT = int(os.environ.get("SPARKPULSE_PORT", "8787"))
+# --- Configuration --------------------------------------------------------
+# Single home for user data: `config.env` next to this file (KEY=VALUE,
+# gitignored — see config.env.template). Real environment variables override
+# the file. The file is re-read whenever its mtime changes, so ROUTER/BASALT
+# endpoints apply live with no restart; HOST/PORT bind at startup.
+_CONFIG_FILE = os.environ.get(
+    "SPARKPULSE_CONFIG",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.env"),
+)
+_config_cache = {"mtime": None, "values": {}}
+
+
+def _load_config():
+    try:
+        mtime = os.path.getmtime(_CONFIG_FILE)
+    except OSError:
+        mtime = None
+    if mtime != _config_cache["mtime"]:
+        values = {}
+        try:
+            with open(_CONFIG_FILE, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    values[k.strip()] = v.strip()
+        except OSError:
+            pass
+        _config_cache.update(mtime=mtime, values=values)
+    merged = dict(_config_cache["values"])
+    merged.update({k: v for k, v in os.environ.items() if k.startswith("SPARKPULSE_")})
+    return merged
+
+
+def _cfg(key, default):
+    return _load_config().get(key) or default
+
+
+def _router_base():
+    return _cfg("SPARKPULSE_ROUTER_BASE", "http://127.0.0.1:8180").rstrip("/")
+
+
+def _basalt_base():
+    return _cfg("SPARKPULSE_BASALT_BASE", "http://127.0.0.1:8095").rstrip("/")
+
+
+HOST = _cfg("SPARKPULSE_HOST", "127.0.0.1")
+PORT = int(_cfg("SPARKPULSE_PORT", "8787"))
 
 
 def _gb(bytes_: float) -> float:
@@ -204,12 +251,10 @@ def build_payload():
     }
 
 
-# 2026-12-21 retarget: the old llama.cpp router (:8080, models.ini) is gone.
-# The single entry point is now llama-swap (:8180), which also proxies the
-# Basalt peer (:8095) as `basalt/<alias>`. Basalt is queried directly only
-# for per-model status, which llama-swap does not report for peers.
-ROUTER_BASE = os.environ.get("SPARKPULSE_ROUTER_BASE", "http://127.0.0.1:8180")
-BASALT_BASE = os.environ.get("SPARKPULSE_BASALT_BASE", "http://127.0.0.1:8095")
+# Router endpoints come from the config file (see _router_base/_basalt_base):
+# the single entry point is llama-swap, which also proxies the Basalt peer
+# as `basalt/<alias>`; Basalt is queried directly only for per-model status,
+# which llama-swap does not report for peers.
 
 MAX_HISTORY = 3600  # 1 sample/s -> 1 hour of telemetry in memory
 history_buffer = []
@@ -245,9 +290,9 @@ def _router_models():
     llama-swap reports status for its own models but not for peers:
     `basalt/<alias>` rows take their status from Basalt (:8095) directly.
     """
-    out = _fetch_models(ROUTER_BASE)
+    out = _fetch_models(_router_base())
     if any(m["status"] == "unknown" for m in out):
-        basalt = {m["alias"]: m["status"] for m in _fetch_models(BASALT_BASE)}
+        basalt = {m["alias"]: m["status"] for m in _fetch_models(_basalt_base())}
         for m in out:
             if m["status"] == "unknown" and "/" in m["alias"]:
                 m["status"] = basalt.get(m["alias"].split("/", 1)[1], "unknown")
@@ -283,7 +328,7 @@ def _switch_model(alias):
         try:
             payload = json.dumps({"model": alias, "max_tokens": 1}).encode("utf-8")
             req = urllib.request.Request(
-                ROUTER_BASE + "/v1/chat/completions",
+                _router_base() + "/v1/chat/completions",
                 data=payload,
                 headers={"Content-Type": "application/json"},
             )
@@ -358,8 +403,55 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def _handle_chat(self):
+        """POST /api/chat — inference on a local model via the router.
+
+        Body: {model, messages, max_tokens?}. The router (llama-swap) loads
+        the model on demand; the reply is the router's OpenAI-shaped JSON,
+        passed through unchanged. Long timeout: a cold model can take
+        minutes to load.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            alias = data["model"]
+            messages = data["messages"]
+        except Exception:
+            self.send_response(400, "Invalid chat body")
+            self.end_headers()
+            return
+        if alias not in _valid_aliases():
+            self.send_response(400, "Invalid model alias")
+            self.end_headers()
+            return
+        payload = {"model": alias, "messages": messages, "stream": False}
+        if data.get("max_tokens"):
+            payload["max_tokens"] = int(data["max_tokens"])
+        req = urllib.request.Request(
+            _router_base() + "/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                body = r.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as e:
+            body = json.dumps({"error": "router unreachable: %s" % e}).encode("utf-8")
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     def do_POST(self):
-        if self.path == "/api/commands":
+        if self.path == "/api/chat":
+            self._handle_chat()
+        elif self.path == "/api/commands":
             content_length = int(self.headers["Content-Length"])
             post_data = self.rfile.read(content_length)
             try:
