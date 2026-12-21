@@ -425,6 +425,9 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         payload = {"model": alias, "messages": messages, "stream": False}
+        if getattr(self, "_chat_stream", False):
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
         if data.get("max_tokens"):
             payload["max_tokens"] = int(data["max_tokens"])
         req = urllib.request.Request(
@@ -434,6 +437,18 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
         )
         try:
             with urllib.request.urlopen(req, timeout=600) as r:
+                if getattr(self, "_chat_stream", False):
+                    # Pipe the router's SSE through line by line, flushing:
+                    # the app renders tokens as they arrive, and a client
+                    # disconnect (STOP) breaks the loop and closes upstream.
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    for raw in r:
+                        self.wfile.write(raw)
+                        self.wfile.flush()
+                    return
                 body = r.read()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -449,7 +464,10 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_POST(self):
-        if self.path == "/api/chat":
+        if self.path == "/api/chat/stream":
+            self._chat_stream = True
+            self._handle_chat()
+        elif self.path == "/api/chat":
             self._handle_chat()
         elif self.path == "/api/commands":
             content_length = int(self.headers["Content-Length"])
