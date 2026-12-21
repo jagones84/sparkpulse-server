@@ -1,11 +1,16 @@
-# SparkPulse Server (DGX) — ⚠️ WIP · NON COMPLETO
+# SparkPulse Server (DGX)
 
 Endpoint di telemetria per l'app Android **SparkPulse**: espone lo stato della
 DGX Spark (GPU, memoria unificata, modello caricato, processi) e i comandi al
 router llama.cpp.
 
-> **Stato: work in progress — non completo, non stabile.** L'API e lo schema
-> JSON possono cambiare senza preavviso. Non usarlo in produzione.
+> **Stato: resuscitato il 2026-12-21** — il servizio systemd `sparkpulse-status`
+> è attivo sul DGX e `/status.json` risponde sull'IP Tailscale (porta 8787).
+> Causa della morte precedente: unit senza `SPARKPULSE_HOST` → bind su
+> 127.0.0.1, irraggiungibile dal telefono; poi servizio fermato il 2026-12-13.
+> Unit versionata in repo: `sparkpulse-status.service` (installarla in
+> `~/.config/systemd/user/`, poi `systemctl --user enable --now sparkpulse-status`).
+> Resta WIP: API/schema possono cambiare.
 
 ## Requisiti
 - Python 3
