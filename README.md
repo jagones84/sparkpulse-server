@@ -2,7 +2,7 @@
 
 Endpoint di telemetria per l'app Android **SparkPulse**: espone lo stato della
 DGX Spark (GPU, memoria unificata, modello caricato, processi) e i comandi al
-router llama.cpp.
+router locali (llama-swap/Basalt).
 
 > **Stato: resuscitato il 2026-12-21** — il servizio systemd `sparkpulse-status`
 > è attivo sul DGX e `/status.json` risponde sull'IP Tailscale (porta 8787).
@@ -37,7 +37,7 @@ python3 status_server.py
 | Metodo | Path | Descrizione |
 |---|---|---|
 | GET | `/status.json` | telemetria (GPU, memoria, modello, top processi, uptime) |
-| GET | `/api/models` | alias del router llama.cpp (`:8080`) e stato loaded |
+| GET | `/api/models` | modelli di llama-swap (`:8180`, unico ingresso; include i peer `basalt/*` da Basalt `:8095`) e stato loaded |
 | GET | `/api/history?window_s=300` | campioni in memoria (1/s) |
 | POST | `/api/commands` | `{"action":"switch_model","model":"<alias>"}` |
 

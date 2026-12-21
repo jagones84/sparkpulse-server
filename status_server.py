@@ -106,7 +106,7 @@ def _model_info():
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             name = (proc.info.get("name") or "").lower()
-            if "llama-server" not in name and "llama_server" not in name:
+            if "llama-server" not in name and "llama_server" not in name and name != "basalt":
                 continue
             pid = proc.info["pid"]
             vram = gpu_by_pid.get(pid, 0.0)
@@ -116,6 +116,9 @@ def _model_info():
                 idx = cmdline.index("--model")
                 if idx + 1 < len(cmdline):
                     model_name = os.path.basename(cmdline[idx + 1])
+                    for _ext in (".basalt", ".gguf"):
+                        if model_name.endswith(_ext):
+                            model_name = model_name[: -len(_ext)]
             if best is None or vram > best[2]:
                 best = (pid, proc.info["name"], vram, model_name)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -201,8 +204,12 @@ def build_payload():
     }
 
 
-MODELS_INI = "/home/user/Programs/llama_cp/config/models.ini"
-ROUTER_BASE = "http://127.0.0.1:8080"
+# 2026-12-21 retarget: the old llama.cpp router (:8080, models.ini) is gone.
+# The single entry point is now llama-swap (:8180), which also proxies the
+# Basalt peer (:8095) as `basalt/<alias>`. Basalt is queried directly only
+# for per-model status, which llama-swap does not report for peers.
+ROUTER_BASE = os.environ.get("SPARKPULSE_ROUTER_BASE", "http://127.0.0.1:8180")
+BASALT_BASE = os.environ.get("SPARKPULSE_BASALT_BASE", "http://127.0.0.1:8095")
 
 MAX_HISTORY = 3600  # 1 sample/s -> 1 hour of telemetry in memory
 history_buffer = []
@@ -210,26 +217,10 @@ history_lock = threading.Lock()
 model_switch_lock = threading.Lock()
 
 
-def _load_models_ini():
-    """Alias = section names of config/models.ini (skip the [*] defaults)."""
-    aliases = []
+def _fetch_models(base):
+    """[{alias, status}] from an OpenAI-style /v1/models list; [] on failure."""
     try:
-        with open(MODELS_INI, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("[") and line.endswith("]"):
-                    name = line[1:-1].strip()
-                    if name and name != "*":
-                        aliases.append(name)
-    except Exception:
-        pass
-    return aliases
-
-
-def _router_models():
-    """[{alias, status}] from the llama.cpp router on :8080; [] on failure."""
-    try:
-        with urllib.request.urlopen(ROUTER_BASE + "/v1/models", timeout=4) as r:
+        with urllib.request.urlopen(base + "/v1/models", timeout=4) as r:
             data = json.loads(r.read().decode("utf-8") or "{}")
         out = []
         for m in data.get("data", []):
@@ -241,6 +232,26 @@ def _router_models():
         return out
     except Exception:
         return []
+
+
+def _valid_aliases():
+    """Switchable aliases = the ids llama-swap currently exposes."""
+    return [m["alias"] for m in _router_models()]
+
+
+def _router_models():
+    """[{alias, status}] from llama-swap on :8180; [] on failure.
+
+    llama-swap reports status for its own models but not for peers:
+    `basalt/<alias>` rows take their status from Basalt (:8095) directly.
+    """
+    out = _fetch_models(ROUTER_BASE)
+    if any(m["status"] == "unknown" for m in out):
+        basalt = {m["alias"]: m["status"] for m in _fetch_models(BASALT_BASE)}
+        for m in out:
+            if m["status"] == "unknown" and "/" in m["alias"]:
+                m["status"] = basalt.get(m["alias"].split("/", 1)[1], "unknown")
+    return out
 
 
 def _get_model_status():
@@ -355,7 +366,7 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
                 data = json.loads(post_data.decode("utf-8"))
                 if data.get("action") == "switch_model" and "model" in data:
                     alias = data["model"]
-                    valid_aliases = _load_models_ini()
+                    valid_aliases = _valid_aliases()
                     if alias not in valid_aliases:
                         self.send_response(400, "Invalid model alias")
                         self.end_headers()
