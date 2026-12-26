@@ -99,16 +99,16 @@ def _nvidia_gpu_row():
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem",
+                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem,clocks.max.gr",
                 "--format=csv,noheader,nounits",
             ],
             text=True,
             timeout=5,
         ).strip()
         parts = [p.strip() for p in out.split(",")]
-        if len(parts) != 6:
+        if len(parts) != 7:
             return None
-        util, temp, power, total, clock_gr, clock_mem = parts
+        util, temp, power, total, clock_gr, clock_mem, clock_max = parts
 
         def _f(v):
             return float(v) if v not in ("N/A", "[N/A]", "") else None
@@ -120,6 +120,7 @@ def _nvidia_gpu_row():
             "total_w": _f(total),
             "clock_mhz": _f(clock_gr),
             "mem_clock_mhz": _f(clock_mem),
+            "clock_max_mhz": _f(clock_max),
         }
     except Exception:
         return None
@@ -314,6 +315,24 @@ def _top_procs(limit=10):
     return out[:limit]
 
 
+def _gpu_processes():
+    """Per-process VRAM from nvidia-smi compute-apps, enriched via psutil.
+
+    Returns [{pid, name, cmdline, vram_mib}] sorted by VRAM desc. This is
+    the authoritative "who is using the GPU memory" list on GB10.
+    """
+    out = []
+    for pid, name, mib in _gpu_apps():
+        cmdline = None
+        try:
+            cmdline = " ".join(psutil.Process(pid).cmdline()) or None
+        except Exception:
+            pass
+        out.append({"pid": pid, "name": name, "cmdline": cmdline, "vram_mib": mib})
+    out.sort(key=lambda a: a["vram_mib"], reverse=True)
+    return out
+
+
 def build_payload():
     gpu = _nvidia_gpu_row() or {}
     vm = psutil.virtual_memory()
@@ -355,6 +374,7 @@ def build_payload():
             "total_w": gpu.get("total_w"),
             "clock_mhz": gpu.get("clock_mhz"),
             "mem_clock_mhz": gpu.get("mem_clock_mhz"),
+            "clock_max_mhz": gpu.get("clock_max_mhz"),
         },
         "memory": {
             "unified_used_gb": ram_used_gb,
@@ -368,6 +388,7 @@ def build_payload():
         "network": net_r,
         "disk": disk_block,
         "model": model,
+        "gpu_processes": _gpu_processes(),
         "top_procs": _top_procs(10),
         "uptime_s": round(uptime_s),
     }
