@@ -1,0 +1,20 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Secret scan (history)
+        uses: gitleaks/gitleaks-action@v2
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Compile + smoke test
+        run: |
+          pip install psutil
+          python3 -m py_compile status_server.py
+          SPARKPULSE_HOST=127.0.0.1 SPARKPULSE_PORT=18787 python3 status_server.py &
+          sleep 3
+          curl -fs http://127.0.0.1:18787/status.json | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'cpu' in d or 'gpu' in d"
+          curl -fs "http://127.0.0.1:18787/api/history?range=5m" | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'start' in d and 'end' in d"

@@ -1,11 +1,11 @@
 [Unit]
-Description=SparkPulse DGX status endpoint (JAG-16 AppMobile)
+Description=SparkPulse DGX status endpoint
 After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/Repositories/MyRepos/sparkpulse-server/status_server.py
+ExecStart=/usr/bin/python3 %h/sparkpulse-server/status_server.py
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

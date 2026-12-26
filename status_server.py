@@ -2,7 +2,7 @@
 """SparkPulse status endpoint for the DGX Spark (GB10).
 
 Serves GET /status.json matching the SparkPulse Android contract
-(single source of truth, see JAG-16):
+(single source of truth):
 
 {
   "ts": <unix seconds>,
@@ -34,7 +34,7 @@ import urllib.request
 
 import psutil
 
-# JAG-127: the bind host is personal network data — never hardcode it. Set
+# The bind host is personal network data — never hardcode it. Set
 # SPARKPULSE_HOST to the DGX's reachable address (e.g. its Tailscale IP);
 # default binds loopback only. (0.0.0.0:8787 may clash with a dashboard on
 # 127.0.0.1:8787, so we do not default to it.)
