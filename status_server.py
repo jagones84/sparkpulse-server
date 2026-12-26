@@ -292,8 +292,10 @@ def _top_procs(limit=10):
     for proc in procs:
         try:
             info = proc.info
+            if not info.get("cmdline"):
+                continue  # kernel thread / zombie: no cmdline, not a real workload process
             rss = info["memory_info"].rss if info.get("memory_info") else 0
-            cmdline = " ".join(info.get("cmdline") or []) or (info.get("name") or "?")
+            cmdline = " ".join(info["cmdline"])
             out.append({
                 "pid": info["pid"],
                 "ppid": info.get("ppid"),
@@ -308,7 +310,7 @@ def _top_procs(limit=10):
             })
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    out.sort(key=lambda p: p["cpu_pct"], reverse=True)
+    out.sort(key=lambda p: (p["cpu_pct"], p["rss_mb"]), reverse=True)
     return out[:limit]
 
 
