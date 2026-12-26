@@ -99,21 +99,27 @@ def _nvidia_gpu_row():
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit",
+                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem",
                 "--format=csv,noheader,nounits",
             ],
             text=True,
             timeout=5,
         ).strip()
         parts = [p.strip() for p in out.split(",")]
-        if len(parts) != 4:
+        if len(parts) != 6:
             return None
-        util, temp, power, total = parts
+        util, temp, power, total, clock_gr, clock_mem = parts
+
+        def _f(v):
+            return float(v) if v not in ("N/A", "[N/A]", "") else None
+
         return {
-            "util": float(util) if util not in ("N/A", "[N/A]", "") else None,
-            "temp": float(temp) if temp not in ("N/A", "[N/A]", "") else None,
-            "power_w": float(power) if power not in ("N/A", "[N/A]", "") else None,
-            "total_w": float(total) if total not in ("N/A", "[N/A]", "") else None,
+            "util": _f(util),
+            "temp": _f(temp),
+            "power_w": _f(power),
+            "total_w": _f(total),
+            "clock_mhz": _f(clock_gr),
+            "mem_clock_mhz": _f(clock_mem),
         }
     except Exception:
         return None
@@ -181,7 +187,90 @@ def _model_info():
     }
 
 
-def _top_procs(limit=3):
+_io_prev = {"ts": None, "net": None, "disk": None}
+
+
+def _rates():
+    """Network/disk throughput (bytes/s) from psutil counters delta."""
+    now = time.time()
+    try:
+        net = psutil.net_io_counters()
+        disk = psutil.disk_io_counters()
+    except Exception:
+        return {"rx_bps": None, "tx_bps": None}, {"read_bps": None, "write_bps": None}
+    prev = _io_prev
+    net_r, disk_r = {"rx_bps": None, "tx_bps": None}, {"read_bps": None, "write_bps": None}
+    if prev["ts"] and now > prev["ts"]:
+        dt = now - prev["ts"]
+        if prev["net"] is not None:
+            net_r = {
+                "rx_bps": round((net.bytes_recv - prev["net"].bytes_recv) / dt, 1),
+                "tx_bps": round((net.bytes_sent - prev["net"].bytes_sent) / dt, 1),
+            }
+        if prev["disk"] is not None and disk is not None:
+            disk_r = {
+                "read_bps": round((disk.read_bytes - prev["disk"].read_bytes) / dt, 1),
+                "write_bps": round((disk.write_bytes - prev["disk"].write_bytes) / dt, 1),
+            }
+    _io_prev.update(ts=now, net=net, disk=disk)
+    return net_r, disk_r
+
+
+def _cpu_temp_c():
+    """SoC/CPU temperature: average of acpitz zones on GB10, else None."""
+    try:
+        temps = psutil.sensors_temperatures()
+        vals = [e.current for k, v in temps.items() if k.startswith("acpitz") for e in v]
+        return round(sum(vals) / len(vals), 1) if vals else None
+    except Exception:
+        return None
+
+
+_cpu_prev = None
+
+
+def _cpu_times_snapshot():
+    """Per-core (busy, total) jiffies from /proc/stat."""
+    out = []
+    with open("/proc/stat") as f:
+        for line in f:
+            if not line.startswith("cpu") or line.startswith("cpu "):
+                continue
+            parts = line.split()[1:]
+            vals = [int(v) for v in parts[:8]]
+            idle = vals[3] + vals[4]
+            out.append((sum(vals) - idle, sum(vals)))
+    return out
+
+
+def _cpu_block():
+    # Own /proc/stat delta: psutil.cpu_percent() returned 0.0 for every core
+    # in this service (its last-call tracking is disturbed by concurrent
+    # callers), so per-core utilization is derived here directly.
+    global _cpu_prev
+    snap = _cpu_times_snapshot()
+    per_core = []
+    if _cpu_prev and len(_cpu_prev) == len(snap):
+        for (b0, t0), (b1, t1) in zip(_cpu_prev, snap):
+            dt = t1 - t0
+            per_core.append(round(100.0 * (b1 - b0) / dt, 1) if dt > 0 else 0.0)
+    else:
+        per_core = [0.0] * len(snap)
+    _cpu_prev = snap
+    freq = psutil.cpu_freq()
+    load1, load5, load15 = psutil.getloadavg()
+    return {
+        "util": round(sum(per_core) / len(per_core), 1) if per_core else None,
+        "per_core": per_core,
+        "count": len(per_core),
+        "freq_mhz": round(freq.current) if freq else None,
+        "freq_max_mhz": round(freq.max) if freq else None,
+        "temp_c": _cpu_temp_c(),
+        "load": [round(load1, 2), round(load5, 2), round(load15, 2)],
+    }
+
+
+def _top_procs(limit=5):
     out = []
     seen = set()
     for proc in sorted(
@@ -197,11 +286,17 @@ def _top_procs(limit=3):
             if pid in seen:
                 continue
             seen.add(pid)
+            cpu_pct = None
+            try:
+                cpu_pct = round(proc.cpu_percent(), 1)
+            except Exception:
+                pass
             out.append(
                 {
                     "pid": pid,
                     "name": (info["name"] or "?"),
                     "mem_gb": _gb(info.get("memory_info").rss),
+                    "cpu_pct": cpu_pct,
                 }
             )
             if len(out) >= limit:
@@ -229,14 +324,29 @@ def build_payload():
     except Exception:
         uptime_s = round(time.time() - psutil.boot_time())
 
+    net_r, disk_r = _rates()
+    swap = psutil.swap_memory()
+    try:
+        du = psutil.disk_usage("/")
+        disk_block = {"used_gb": _gb(du.used), "total_gb": _gb(du.total), **disk_r}
+    except Exception:
+        disk_block = {"used_gb": None, "total_gb": None, **disk_r}
     return {
         "ts": round(time.time()),
         "host": socket.gethostname(),
+        "system": {
+            "os": f"{os.uname().sysname} {os.uname().release}",
+            "arch": os.uname().machine,
+            "cpu_name": "GB10 Grace (20-core ARM)" if os.uname().machine == "aarch64" else os.uname().machine,
+        },
+        "cpu": _cpu_block(),
         "gpu": {
             "util": gpu.get("util"),
             "temp": gpu.get("temp"),
             "power_w": gpu.get("power_w"),
             "total_w": gpu.get("total_w"),
+            "clock_mhz": gpu.get("clock_mhz"),
+            "mem_clock_mhz": gpu.get("mem_clock_mhz"),
         },
         "memory": {
             "unified_used_gb": ram_used_gb,
@@ -244,9 +354,13 @@ def build_payload():
             "ram_used_gb": ram_used_gb,
             "ram_total_gb": ram_total_gb,
             "vram_used_gb": vram_used_gb,
+            "swap_used_gb": _gb(swap.used),
+            "swap_total_gb": _gb(swap.total),
         },
+        "network": net_r,
+        "disk": disk_block,
         "model": model,
-        "top_procs": _top_procs(3),
+        "top_procs": _top_procs(5),
         "uptime_s": round(uptime_s),
     }
 
@@ -259,6 +373,61 @@ def build_payload():
 MAX_HISTORY = 3600  # 1 sample/s -> 1 hour of telemetry in memory
 history_buffer = []
 history_lock = threading.Lock()
+# Long-range history: 1-minute averages, 24h, persisted to disk (gitignored)
+# so ranges survive restarts.
+MINUTE_HISTORY_MAX = 1440
+minute_buffer = []
+_MINUTE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history_minutes.json")
+_minute_acc = {"minute": None, "samples": []}
+
+try:
+    with open(_MINUTE_FILE, encoding="utf-8") as _f:
+        minute_buffer = json.load(_f)[-MINUTE_HISTORY_MAX:]
+except Exception:
+    minute_buffer = []
+
+
+def _persist_minutes():
+    try:
+        with open(_MINUTE_FILE, "w", encoding="utf-8") as f:
+            json.dump(minute_buffer[-MINUTE_HISTORY_MAX:], f)
+    except Exception:
+        pass
+
+
+def _avg(samples, path):
+    vals = []
+    for s in samples:
+        cur = s
+        for k in path:
+            cur = (cur or {}).get(k) if isinstance(cur, dict) else None
+        if isinstance(cur, (int, float)):
+            vals.append(cur)
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+
+def _rollup_minute(sample):
+    minute = sample["ts"] // 60
+    if _minute_acc["minute"] is None:
+        _minute_acc.update(minute=minute, samples=[sample])
+        return
+    if minute != _minute_acc["minute"]:
+        acc = _minute_acc["samples"]
+        if acc:
+            minute_buffer.append({
+                "ts": _minute_acc["minute"] * 60,
+                "gpu": {"util": _avg(acc, ("gpu", "util")), "temp": _avg(acc, ("gpu", "temp")),
+                        "power_w": _avg(acc, ("gpu", "power_w"))},
+                "cpu": {"util": _avg(acc, ("cpu", "util")), "temp_c": _avg(acc, ("cpu", "temp_c"))},
+                "memory": {"unified_used_gb": _avg(acc, ("memory", "unified_used_gb"))},
+                "network": {"rx_bps": _avg(acc, ("network", "rx_bps")), "tx_bps": _avg(acc, ("network", "tx_bps"))},
+                "disk": {"read_bps": _avg(acc, ("disk", "read_bps")), "write_bps": _avg(acc, ("disk", "write_bps"))},
+            })
+            del minute_buffer[:-MINUTE_HISTORY_MAX]
+            _persist_minutes()
+        _minute_acc.update(minute=minute, samples=[sample])
+    else:
+        _minute_acc["samples"].append(sample)
 model_switch_lock = threading.Lock()
 
 
@@ -354,12 +523,20 @@ def _update_history():
                 "temp": (p.get("gpu") or {}).get("temp"),
                 "power_w": (p.get("gpu") or {}).get("power_w"),
             },
+            "cpu": {
+                "util": (p.get("cpu") or {}).get("util"),
+                "temp_c": (p.get("cpu") or {}).get("temp_c"),
+                "per_core": (p.get("cpu") or {}).get("per_core"),
+            },
             "memory": {"unified_used_gb": (p.get("memory") or {}).get("unified_used_gb")},
+            "network": p.get("network") or {},
+            "disk": {k: (p.get("disk") or {}).get(k) for k in ("read_bps", "write_bps")},
         }
         with history_lock:
             history_buffer.append(sample)
             if len(history_buffer) > MAX_HISTORY:
                 del history_buffer[: len(history_buffer) - MAX_HISTORY]
+            _rollup_minute(sample)
     except Exception:
         pass
 
@@ -390,11 +567,25 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path == "/api/history":
-            window_s = int(self.path.split("?window_s=")[1]) if "?window_s=" in self.path else 300
+            from urllib.parse import parse_qs, urlparse
+
+            qs = parse_qs(urlparse(self.path).query)
+            ranges = {"5m": 300, "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400}
+            window_s = ranges.get((qs.get("range") or [""])[0])
+            if window_s is None:
+                try:
+                    window_s = int((qs.get("window_s") or ["300"])[0])
+                except ValueError:
+                    window_s = 300
+            now = round(time.time())
             with history_lock:
-                samples = min(window_s, len(history_buffer))
-                history = history_buffer[-samples:]
-            body = json.dumps(history, indent=2).encode("utf-8")
+                if window_s <= MAX_HISTORY:
+                    history = [s for s in history_buffer if s["ts"] >= now - window_s]
+                else:
+                    history = [s for s in minute_buffer if s["ts"] >= now - window_s]
+            body = json.dumps(
+                {"window_s": window_s, "samples": history}, indent=2
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

@@ -1,4 +1,5 @@
 __pycache__/
+history_minutes.json
 *.pyc
 .env
 config.env
