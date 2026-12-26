@@ -153,9 +153,11 @@ def _gpu_apps():
     return apps
 
 
-def _model_info():
+def _model_info(gpu_apps=None):
     """Detect the loaded llama-server model from processes + GPU apps."""
-    gpu_by_pid = {pid: used_mib for pid, _, used_mib in _gpu_apps()}
+    if gpu_apps is None:
+        gpu_apps = _gpu_apps()
+    gpu_by_pid = {pid: used_mib for pid, _, used_mib in gpu_apps}
     best = None  # (pid, name, vram_mib, model_name)
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
@@ -315,14 +317,14 @@ def _top_procs(limit=10):
     return out[:limit]
 
 
-def _gpu_processes():
+def _gpu_processes(gpu_apps=None):
     """Per-process VRAM from nvidia-smi compute-apps, enriched via psutil.
 
     Returns [{pid, name, cmdline, vram_mib}] sorted by VRAM desc. This is
     the authoritative "who is using the GPU memory" list on GB10.
     """
     out = []
-    for pid, name, mib in _gpu_apps():
+    for pid, name, mib in (gpu_apps if gpu_apps is not None else _gpu_apps()):
         cmdline = None
         try:
             cmdline = " ".join(psutil.Process(pid).cmdline()) or None
@@ -333,12 +335,39 @@ def _gpu_processes():
     return out
 
 
+def _gpu_graphics_processes(gpu_apps):
+    """GPU processes from `nvidia-smi pmon` that are NOT in compute-apps.
+
+    On GB10 these are graphics/desktop contexts (Xorg, browsers, shells):
+    the driver gives them no separate memory figure — they share the
+    unified memory pool. Listed so the VRAM breakdown can account for
+    their existence instead of pretending the compute sum is everything.
+    """
+    known = {pid for pid, _, _ in gpu_apps}
+    out = []
+    try:
+        raw = subprocess.check_output(["nvidia-smi", "pmon", "-c", "1"], text=True, timeout=5)
+        seen = set()
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) < 10 or not parts[1].isdigit():
+                continue
+            pid = int(parts[1])
+            if pid in known or pid in seen:
+                continue
+            seen.add(pid)
+            out.append({"pid": pid, "name": parts[-1]})
+    except Exception:
+        pass
+    return out
+
+
 def build_payload():
     gpu = _nvidia_gpu_row() or {}
     vm = psutil.virtual_memory()
     gpu_apps = _gpu_apps()
     vram_used_gb = round(sum(mib for _, _, mib in gpu_apps) / 1024.0, 2)
-    model = _model_info()
+    model = _model_info(gpu_apps)
 
     # On GB10 the system RAM is the unified memory; nvidia-smi reports N/A
     # for FB memory on this driver, so unified is derived from psutil.
@@ -388,7 +417,9 @@ def build_payload():
         "network": net_r,
         "disk": disk_block,
         "model": model,
-        "gpu_processes": _gpu_processes(),
+        "gpu_processes": _gpu_processes(gpu_apps),
+        "gpu_graphics_processes": _gpu_graphics_processes(gpu_apps),
+        "gpu_mem_note": "GB10 unified memory: nvidia-smi FB total is N/A; per-process compute-apps figures are the only attributed GPU memory. Graphics/desktop processes share the same unified pool without a separate per-process figure.",
         "top_procs": _top_procs(10),
         "uptime_s": round(uptime_s),
     }
