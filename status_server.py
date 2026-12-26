@@ -270,40 +270,46 @@ def _cpu_block():
     }
 
 
-def _top_procs(limit=5):
-    out = []
-    seen = set()
-    for proc in sorted(
-        psutil.process_iter(["pid", "name", "memory_info"]),
-        key=lambda p: (p.info.get("memory_info").rss if p.info.get("memory_info") else 0),
-        reverse=True,
-    ):
+def _top_procs(limit=10):
+    """Top processes by CPU% with full identity.
+
+    Fields: pid, ppid, user, name, FULL cmdline (never truncated),
+    cpu_pct, mem_pct, rss_mb, elapsed_s. cpu_percent() needs two reads
+    on the same Process objects, so prime all, wait, then read.
+    """
+    attrs = ["pid", "ppid", "username", "name", "cmdline",
+             "memory_info", "memory_percent", "create_time"]
+    procs = []
+    for proc in psutil.process_iter(attrs):
         try:
-            info = proc.info
-            if info.get("memory_info") is None:
-                continue
-            pid = info["pid"]
-            if pid in seen:
-                continue
-            seen.add(pid)
-            cpu_pct = None
-            try:
-                cpu_pct = round(proc.cpu_percent(), 1)
-            except Exception:
-                pass
-            out.append(
-                {
-                    "pid": pid,
-                    "name": (info["name"] or "?"),
-                    "mem_gb": _gb(info.get("memory_info").rss),
-                    "cpu_pct": cpu_pct,
-                }
-            )
-            if len(out) >= limit:
-                break
+            proc.cpu_percent()
+            procs.append(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    return out
+    time.sleep(0.25)
+    now = time.time()
+    out = []
+    for proc in procs:
+        try:
+            info = proc.info
+            rss = info["memory_info"].rss if info.get("memory_info") else 0
+            cmdline = " ".join(info.get("cmdline") or []) or (info.get("name") or "?")
+            out.append({
+                "pid": info["pid"],
+                "ppid": info.get("ppid"),
+                "user": info.get("username"),
+                "name": info.get("name") or "?",
+                "cmdline": cmdline,
+                "cpu_pct": round(proc.cpu_percent(), 1),
+                "mem_pct": round(info.get("memory_percent") or 0.0, 1),
+                "rss_mb": round(rss / 1e6, 1),
+                "mem_gb": _gb(rss),
+                "elapsed_s": round(now - info["create_time"]) if info.get("create_time") else None,
+            })
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    out.sort(key=lambda p: p["cpu_pct"], reverse=True)
+    return out[:limit]
 
 
 def build_payload():
@@ -360,7 +366,7 @@ def build_payload():
         "network": net_r,
         "disk": disk_block,
         "model": model,
-        "top_procs": _top_procs(5),
+        "top_procs": _top_procs(10),
         "uptime_s": round(uptime_s),
     }
 
@@ -406,6 +412,17 @@ def _avg(samples, path):
     return round(sum(vals) / len(vals), 2) if vals else None
 
 
+def _extreme(samples, path, fn):
+    vals = []
+    for s in samples:
+        cur = s
+        for k in path:
+            cur = (cur or {}).get(k) if isinstance(cur, dict) else None
+        if isinstance(cur, (int, float)):
+            vals.append(cur)
+    return round(fn(vals), 2) if vals else None
+
+
 def _rollup_minute(sample):
     minute = sample["ts"] // 60
     if _minute_acc["minute"] is None:
@@ -416,12 +433,16 @@ def _rollup_minute(sample):
         if acc:
             minute_buffer.append({
                 "ts": _minute_acc["minute"] * 60,
-                "gpu": {"util": _avg(acc, ("gpu", "util")), "temp": _avg(acc, ("gpu", "temp")),
-                        "power_w": _avg(acc, ("gpu", "power_w"))},
-                "cpu": {"util": _avg(acc, ("cpu", "util")), "temp_c": _avg(acc, ("cpu", "temp_c"))},
-                "memory": {"unified_used_gb": _avg(acc, ("memory", "unified_used_gb"))},
-                "network": {"rx_bps": _avg(acc, ("network", "rx_bps")), "tx_bps": _avg(acc, ("network", "tx_bps"))},
-                "disk": {"read_bps": _avg(acc, ("disk", "read_bps")), "write_bps": _avg(acc, ("disk", "write_bps"))},
+                "gpu": {"util": _avg(acc, ("gpu", "util")), "util_min": _extreme(acc, ("gpu", "util"), min), "util_max": _extreme(acc, ("gpu", "util"), max),
+                        "temp": _avg(acc, ("gpu", "temp")), "temp_min": _extreme(acc, ("gpu", "temp"), min), "temp_max": _extreme(acc, ("gpu", "temp"), max),
+                        "power_w": _avg(acc, ("gpu", "power_w")), "power_w_min": _extreme(acc, ("gpu", "power_w"), min), "power_w_max": _extreme(acc, ("gpu", "power_w"), max)},
+                "cpu": {"util": _avg(acc, ("cpu", "util")), "util_min": _extreme(acc, ("cpu", "util"), min), "util_max": _extreme(acc, ("cpu", "util"), max),
+                        "temp_c": _avg(acc, ("cpu", "temp_c")), "temp_c_min": _extreme(acc, ("cpu", "temp_c"), min), "temp_c_max": _extreme(acc, ("cpu", "temp_c"), max)},
+                "memory": {"unified_used_gb": _avg(acc, ("memory", "unified_used_gb")), "unified_used_gb_min": _extreme(acc, ("memory", "unified_used_gb"), min), "unified_used_gb_max": _extreme(acc, ("memory", "unified_used_gb"), max)},
+                "network": {"rx_bps": _avg(acc, ("network", "rx_bps")), "rx_bps_min": _extreme(acc, ("network", "rx_bps"), min), "rx_bps_max": _extreme(acc, ("network", "rx_bps"), max),
+                            "tx_bps": _avg(acc, ("network", "tx_bps")), "tx_bps_min": _extreme(acc, ("network", "tx_bps"), min), "tx_bps_max": _extreme(acc, ("network", "tx_bps"), max)},
+                "disk": {"read_bps": _avg(acc, ("disk", "read_bps")), "read_bps_min": _extreme(acc, ("disk", "read_bps"), min), "read_bps_max": _extreme(acc, ("disk", "read_bps"), max),
+                         "write_bps": _avg(acc, ("disk", "write_bps")), "write_bps_min": _extreme(acc, ("disk", "write_bps"), min), "write_bps_max": _extreme(acc, ("disk", "write_bps"), max)},
             })
             del minute_buffer[:-MINUTE_HISTORY_MAX]
             _persist_minutes()
@@ -541,6 +562,44 @@ def _update_history():
         pass
 
 
+_METRIC_PATHS = [("gpu", "util"), ("gpu", "temp"), ("gpu", "power_w"),
+                 ("cpu", "util"), ("cpu", "temp_c"),
+                 ("memory", "unified_used_gb"),
+                 ("network", "rx_bps"), ("network", "tx_bps"),
+                 ("disk", "read_bps"), ("disk", "write_bps")]
+
+
+def _bucketize(samples, bucket_s):
+    """Aggregate samples into fixed time buckets, preserving peaks.
+
+    Output sample: bucket mean under the metric key, plus <key>_min and
+    <key>_max, so charts draw a min-max envelope + mean line with straight
+    segments. No smoothing, no moving average, peaks never clipped away.
+    """
+    buckets = {}
+    for s in samples:
+        buckets.setdefault((s["ts"] // bucket_s) * bucket_s, []).append(s)
+    out = []
+    for b in sorted(buckets):
+        sample = {"ts": b}
+        for section, key in _METRIC_PATHS:
+            avgs, mins, maxs = [], [], []
+            for s in buckets[b]:
+                d = s.get(section) or {}
+                v = d.get(key)
+                if isinstance(v, (int, float)):
+                    avgs.append(v)
+                    mins.append(d.get(key + "_min", v))
+                    maxs.append(d.get(key + "_max", v))
+            if avgs:
+                sec = sample.setdefault(section, {})
+                sec[key] = round(sum(avgs) / len(avgs), 2)
+                sec[key + "_min"] = round(min(mins), 2)
+                sec[key + "_max"] = round(max(maxs), 2)
+        out.append(sample)
+    return out
+
+
 def _history_loop():
     while True:
         _update_history()
@@ -580,11 +639,21 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
             now = round(time.time())
             with history_lock:
                 if window_s <= MAX_HISTORY:
-                    history = [s for s in history_buffer if s["ts"] >= now - window_s]
+                    source = [s for s in history_buffer if s["ts"] >= now - window_s]
                 else:
-                    history = [s for s in minute_buffer if s["ts"] >= now - window_s]
+                    source = [s for s in minute_buffer if s["ts"] >= now - window_s]
+            # Report the fixed window [now-window, now]: clients must pin
+            # the chart domain to it, never auto-zoom to the data extent.
+            # Raw 1s samples for 5m/15m; peak-preserving buckets (~240
+            # points) for longer ranges.
+            if window_s <= 900:
+                history, bucket_s = source, 1
+            else:
+                bucket_s = max(1, window_s // 240)
+                history = _bucketize(source, bucket_s)
             body = json.dumps(
-                {"window_s": window_s, "samples": history}, indent=2
+                {"window_s": window_s, "start": now - window_s, "end": now,
+                 "bucket_s": bucket_s, "samples": history}, indent=2
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
