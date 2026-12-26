@@ -355,6 +355,8 @@ def _gpu_graphics_processes(gpu_apps):
             pid = int(parts[1])
             if pid in known or pid in seen:
                 continue
+            if parts[-1].startswith("-"):
+                continue
             seen.add(pid)
             out.append({"pid": pid, "name": parts[-1]})
     except Exception:
