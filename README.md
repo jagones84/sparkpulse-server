@@ -51,12 +51,31 @@ systemctl --user enable --now sparkpulse-status
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/status.json` | instant telemetry: cpu (per-core, freq, temp), gpu (util, temp, power, clock, VRAM), memory/swap, network, disk, system info, loaded model, top-10 processes (pid, ppid, user, cpu/mem %, RSS, elapsed, full cmdline), uptime |
+| GET | `/status.json` | instant telemetry: cpu (per-core, freq, temp), gpu (util, temp, power, clock, VRAM), memory (unified = system RAM, with a reconciling breakdown) / swap, network, disk, system info, loaded model, top-10 processes **by system memory (PSS)** (pid, ppid, user, cpu/mem %, RSS, PSS, elapsed, full cmdline), uptime |
 | GET | `/api/history?range=5m\|15m\|1h\|6h\|24h` | time series on a **fixed window**: response carries `start`/`end`; raw 1 s samples for short ranges, peak-preserving min–max buckets for long ones. In-memory 1 s ring (1 h) + persisted 1-minute rollups (24 h, `history_minutes.json`, gitignored) |
 | GET | `/api/models` | router models (incl. `basalt/*` peers) with loaded state |
 | POST | `/api/commands` | `{"action":"switch_model","model":"<alias>"}` |
 | POST | `/api/chat` | `{"model":"<alias>","messages":[...],"max_tokens":N?}` → OpenAI-shaped router response |
 | POST | `/api/chat/stream` | same, SSE streaming passthrough |
+
+## Memory accounting
+
+On GB10 the system RAM **is** the unified memory, so `unified_*` and
+`ram_*` in `/status.json` are the same figure. `memory` also carries a
+breakdown that adds up:
+
+- `system_procs_sum_gb` — sum of the reported processes' **system** memory,
+  from `/proc/<pid>/smaps_rollup` **PSS** where available (RSS fallback).
+  `top_procs` is sorted by this value, descending.
+- `system_other_gb` — explicit rest: every other process, the kernel, page
+  cache and shared pages not attributed to a listed process.
+- `system_procs_sum_gb + system_other_gb == system_used_gb` within
+  `system_reconcile_tolerance_gb`.
+
+`vram_used_gb` is **attributed GPU compute memory only** (sum of
+`nvidia-smi` compute-apps): a different number from unified memory, not an
+extra bucket of it. Graphics/desktop processes that share the unified pool
+without a driver figure are listed under `gpu_graphics_processes`.
 
 ## License
 

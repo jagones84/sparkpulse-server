@@ -273,12 +273,31 @@ def _cpu_block():
     }
 
 
+def _pss_kb(pid):
+    """Proportional set size (KiB) from /proc/<pid>/smaps_rollup, else None.
+
+    PSS counts a shared page once per process that maps it, so summing PSS
+    over all processes approximates real system memory use without
+    double-counting shared libraries. None when the kernel/pid exposes no
+    smaps_rollup (then RSS is the fallback).
+    """
+    try:
+        with open("/proc/%d/smaps_rollup" % pid) as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _top_procs(limit=10):
-    """Top processes by CPU% with full identity.
+    """Top processes by SYSTEM memory (PSS preferred, RSS fallback).
 
     Fields: pid, ppid, user, name, FULL cmdline (never truncated),
-    cpu_pct, mem_pct, rss_mb, elapsed_s. cpu_percent() needs two reads
-    on the same Process objects, so prime all, wait, then read.
+    cpu_pct, mem_pct, rss_mb, mem_gb (RSS), pss_mb and system_mem_gb
+    (PSS when the kernel exposes it, else RSS). cpu_percent() needs two
+    reads on the same Process objects, so prime all, wait, then read.
     """
     attrs = ["pid", "ppid", "username", "name", "cmdline",
              "memory_info", "memory_percent", "create_time"]
@@ -313,7 +332,22 @@ def _top_procs(limit=10):
             })
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    out.sort(key=lambda p: (p["cpu_pct"], p["rss_mb"]), reverse=True)
+    # Rank by system memory. PSS (smaps_rollup) is a per-process file read,
+    # so probe only the strongest RSS candidates before the final sort:
+    # PSS <= RSS, so a true top-`limit` PSS process is inside this window.
+    out.sort(key=lambda p: p["rss_mb"], reverse=True)
+    for p in out[: max(limit * 4, 24)]:
+        pss_kb = _pss_kb(p["pid"])
+        if pss_kb is not None:
+            p["pss_mb"] = round(pss_kb / 1024.0, 1)
+            p["system_mem_gb"] = round(pss_kb / 1024.0 / 1024.0, 2)
+        else:
+            p["pss_mb"] = None
+            p["system_mem_gb"] = p["mem_gb"]
+    for p in out:
+        p.setdefault("pss_mb", None)
+        p.setdefault("system_mem_gb", p["mem_gb"])
+    out.sort(key=lambda p: p["system_mem_gb"] or 0.0, reverse=True)
     return out[:limit]
 
 
@@ -382,6 +416,15 @@ def build_payload():
     except Exception:
         uptime_s = round(time.time() - psutil.boot_time())
 
+    # System-memory reconciliation: the processes we report (top by PSS)
+    # plus an explicit "rest" bucket must add up to the used total. The
+    # rest bucket is honest: it holds every other process, the kernel,
+    # page cache and shared pages not attributed to a listed process.
+    top_procs = _top_procs(10)
+    system_used_gb = ram_used_gb
+    system_procs_sum_gb = round(sum((p.get("system_mem_gb") or 0.0) for p in top_procs), 2)
+    system_other_gb = round(max(0.0, system_used_gb - system_procs_sum_gb), 2)
+
     net_r, disk_r = _rates()
     swap = psutil.swap_memory()
     try:
@@ -408,10 +451,22 @@ def build_payload():
             "clock_max_mhz": gpu.get("clock_max_mhz"),
         },
         "memory": {
+            # Unified memory == system RAM on GB10. `unified_*` and `ram_*`
+            # are the same figure (kept as aliases for older clients).
             "unified_used_gb": ram_used_gb,
             "unified_total_gb": ram_total_gb,
             "ram_used_gb": ram_used_gb,
             "ram_total_gb": ram_total_gb,
+            # System-memory breakdown that reconciles: processes sum +
+            # explicit rest == used, within system_reconcile_tolerance_gb.
+            "system_used_gb": system_used_gb,
+            "system_total_gb": ram_total_gb,
+            "system_procs_sum_gb": system_procs_sum_gb,
+            "system_procs_count": len(top_procs),
+            "system_other_gb": system_other_gb,
+            "system_reconcile_tolerance_gb": 1.0,
+            # VRAM attributed to GPU compute processes only — a *different*
+            # number from unified memory, not an extra bucket of it.
             "vram_used_gb": vram_used_gb,
             "swap_used_gb": _gb(swap.used),
             "swap_total_gb": _gb(swap.total),
@@ -422,7 +477,7 @@ def build_payload():
         "gpu_processes": _gpu_processes(gpu_apps),
         "gpu_graphics_processes": _gpu_graphics_processes(gpu_apps),
         "gpu_mem_note": "GB10 unified memory: nvidia-smi FB total is N/A; per-process compute-apps figures are the only attributed GPU memory. Graphics/desktop processes share the same unified pool without a separate per-process figure.",
-        "top_procs": _top_procs(10),
+        "top_procs": top_procs,
         "uptime_s": round(uptime_s),
     }
 
