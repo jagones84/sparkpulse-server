@@ -97,6 +97,11 @@ script in `history_minutes.json` (gitignored). Short windows (≤ 15 min) return
 raw samples; longer windows return ~240 peak-preserving min–max buckets. The
 response window is fixed (`start = end - window_s`); values are never smoothed.
 
+`memory` carries `unified_used_gb` (always `null` here), `system_used_gb`
+(system RAM) and `vram_used_gb` / `vram_used_pct` (the card's dedicated VRAM)
+as **separate series**, so the app can plot system RAM and GPU VRAM as two
+distinct charts.
+
 ## Honest differences from the DGX
 
 | Field | Windows | Why |
@@ -106,6 +111,7 @@ response window is fixed (`start = end - window_s`); values are never smoothed.
 | `memory.vram_used_gb` | real | `nvidia-smi` device `memory.used` — **dedicated VRAM**, not part of RAM |
 | `memory.vram_total_gb` | real | `nvidia-smi` device `memory.total` — the card's VRAM capacity, a counter separate from system RAM |
 | `top_procs[].pss_mb` | `null` | Windows has no PSS; `system_mem_gb` is RSS-based |
+| `top_procs[].vram_mib` | `null` | no usable per-process VRAM source: nvidia-smi returns `N/A` on WDDM, and the `GPUProcessMemory` counters sum to 3.68× the device total (some instances are cumulative, not gauges) — measured, not trusted |
 | `cpu.temp_c` | `null` | no CPU sensor readable: LibreHardwareMonitor reports `Core (Tctl/Tdie)=0` (its kernel driver cannot read MSRs/SMN, only a foreign `inpoutx64` is loaded) and OpenHardwareMonitor enumerates no temperature sensor at all; the vulnerable-driver blocklist is enabled |
 | `cpu.load` | `[]` | Windows has no load average |
 | `gpu.total_w` | `null` | no equivalent total-power field |

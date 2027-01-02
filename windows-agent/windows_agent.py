@@ -708,7 +708,9 @@ def _rollup_minute(sample):
                 "cpu": {"util": _avg(acc, ("cpu", "util")), "util_min": _extreme(acc, ("cpu", "util"), min), "util_max": _extreme(acc, ("cpu", "util"), max),
                         "temp_c": _avg(acc, ("cpu", "temp_c")), "temp_c_min": _extreme(acc, ("cpu", "temp_c"), min), "temp_c_max": _extreme(acc, ("cpu", "temp_c"), max)},
                 "memory": {"unified_used_gb": _avg(acc, ("memory", "unified_used_gb")), "unified_used_gb_min": _extreme(acc, ("memory", "unified_used_gb"), min), "unified_used_gb_max": _extreme(acc, ("memory", "unified_used_gb"), max),
-                           "system_used_gb": _avg(acc, ("memory", "system_used_gb")), "system_used_gb_min": _extreme(acc, ("memory", "system_used_gb"), min), "system_used_gb_max": _extreme(acc, ("memory", "system_used_gb"), max)},
+                           "system_used_gb": _avg(acc, ("memory", "system_used_gb")), "system_used_gb_min": _extreme(acc, ("memory", "system_used_gb"), min), "system_used_gb_max": _extreme(acc, ("memory", "system_used_gb"), max),
+                           "vram_used_gb": _avg(acc, ("memory", "vram_used_gb")), "vram_used_gb_min": _extreme(acc, ("memory", "vram_used_gb"), min), "vram_used_gb_max": _extreme(acc, ("memory", "vram_used_gb"), max),
+                           "vram_used_pct": _avg(acc, ("memory", "vram_used_pct")), "vram_used_pct_min": _extreme(acc, ("memory", "vram_used_pct"), min), "vram_used_pct_max": _extreme(acc, ("memory", "vram_used_pct"), max)},
                 "network": {"rx_bps": _avg(acc, ("network", "rx_bps")), "rx_bps_min": _extreme(acc, ("network", "rx_bps"), min), "rx_bps_max": _extreme(acc, ("network", "rx_bps"), max),
                             "tx_bps": _avg(acc, ("network", "tx_bps")), "tx_bps_min": _extreme(acc, ("network", "tx_bps"), min), "tx_bps_max": _extreme(acc, ("network", "tx_bps"), max)},
                 "disk": {"read_bps": _avg(acc, ("disk", "read_bps")), "read_bps_min": _extreme(acc, ("disk", "read_bps"), min), "read_bps_max": _extreme(acc, ("disk", "read_bps"), max),
@@ -724,6 +726,14 @@ def _rollup_minute(sample):
 def _push_history(p):
     """Append one telemetry sample to the ring buffer + minute rollup."""
     try:
+        mem = p.get("memory") or {}
+        vram_used = mem.get("vram_used_gb")
+        vram_total = mem.get("vram_total_gb")
+        vram_pct = (
+            round(vram_used / vram_total * 100.0, 1)
+            if isinstance(vram_used, (int, float)) and isinstance(vram_total, (int, float)) and vram_total > 0
+            else None
+        )
         sample = {
             "ts": p.get("ts"),
             "gpu": {
@@ -736,8 +746,12 @@ def _push_history(p):
                 "temp_c": (p.get("cpu") or {}).get("temp_c"),
                 "per_core": (p.get("cpu") or {}).get("per_core"),
             },
-            "memory": {"unified_used_gb": (p.get("memory") or {}).get("unified_used_gb"),
-                       "system_used_gb": (p.get("memory") or {}).get("system_used_gb")},
+            # System RAM and the card's dedicated VRAM are two separate series,
+            # so the app can plot them as two separate charts.
+            "memory": {"unified_used_gb": mem.get("unified_used_gb"),
+                       "system_used_gb": mem.get("system_used_gb"),
+                       "vram_used_gb": vram_used,
+                       "vram_used_pct": vram_pct},
             "network": p.get("network") or {},
             "disk": {k: (p.get("disk") or {}).get(k) for k in ("read_bps", "write_bps")},
         }
@@ -753,6 +767,7 @@ def _push_history(p):
 _METRIC_PATHS = [("gpu", "util"), ("gpu", "temp"), ("gpu", "power_w"),
                  ("cpu", "util"), ("cpu", "temp_c"),
                  ("memory", "unified_used_gb"), ("memory", "system_used_gb"),
+                 ("memory", "vram_used_gb"), ("memory", "vram_used_pct"),
                  ("network", "rx_bps"), ("network", "tx_bps"),
                  ("disk", "read_bps"), ("disk", "write_bps")]
 

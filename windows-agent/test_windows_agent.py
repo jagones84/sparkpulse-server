@@ -274,6 +274,33 @@ class BucketizeTest(unittest.TestCase):
             self.assertIn(key + "_max", out[0][section])
 
 
+class HistorySampleTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = (wa.history_buffer, wa.minute_buffer)
+        wa.history_buffer, wa.minute_buffer = [], []
+
+    def tearDown(self):
+        wa.history_buffer, wa.minute_buffer = self._saved
+
+    def test_push_history_records_vram_and_system_ram_as_two_series(self):
+        wa._push_history({"ts": 100, "gpu": {}, "cpu": {},
+                          "memory": {"system_used_gb": 20.0, "vram_used_gb": 11.0,
+                                     "vram_total_gb": 22.0},
+                          "network": {}, "disk": {}})
+        mem = wa.history_buffer[-1]["memory"]
+        self.assertEqual(mem["system_used_gb"], 20.0)
+        self.assertEqual(mem["vram_used_gb"], 11.0)
+        self.assertEqual(mem["vram_used_pct"], 50.0)
+
+    def test_push_history_vram_pct_null_without_total(self):
+        wa._push_history({"ts": 101, "gpu": {}, "cpu": {},
+                          "memory": {"vram_used_gb": 3.0},
+                          "network": {}, "disk": {}})
+        mem = wa.history_buffer[-1]["memory"]
+        self.assertEqual(mem["vram_used_gb"], 3.0)
+        self.assertIsNone(mem["vram_used_pct"])
+
+
 class HistoryWindowTest(unittest.TestCase):
     def setUp(self):
         self._saved = (wa.history_buffer, wa.minute_buffer)
