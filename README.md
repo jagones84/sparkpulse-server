@@ -58,6 +58,14 @@ systemctl --user enable --now sparkpulse-status
 | POST | `/api/chat` | `{"model":"<alias>","messages":[...],"max_tokens":N?}` → OpenAI-shaped router response |
 | POST | `/api/chat/stream` | same, SSE streaming passthrough |
 
+## Windows agent
+
+`windows-agent/` holds a second, self-contained agent for a Windows PC. It
+speaks the **same** `/status.json` / `/api/history` / `/api/models` contract,
+so the Android app shows both hosts with the same UI. Standard library only
+plus OS tooling (PowerShell/CIM and `nvidia-smi`). See
+[windows-agent/README.md](windows-agent/README.md).
+
 ## Memory accounting
 
 On GB10 the system RAM **is** the unified memory, so `unified_*` and

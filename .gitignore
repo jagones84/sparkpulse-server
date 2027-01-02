@@ -3,3 +3,5 @@ history_minutes.json
 *.pyc
 .env
 config.env
+windows-agent/config.env
+windows-agent/history_minutes.json
