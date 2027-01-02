@@ -295,9 +295,18 @@ def _top_procs(limit=10):
     """Top processes by SYSTEM memory (PSS preferred, RSS fallback).
 
     Fields: pid, ppid, user, name, FULL cmdline (never truncated),
-    cpu_pct, mem_pct, rss_mb, mem_gb (RSS), pss_mb and system_mem_gb
-    (PSS when the kernel exposes it, else RSS). cpu_percent() needs two
-    reads on the same Process objects, so prime all, wait, then read.
+    cpu_pct, cpu_percent_total, cpu_cores, mem_pct, rss_mb, mem_gb (RSS),
+    pss_mb and system_mem_gb (PSS when the kernel exposes it, else RSS).
+    cpu_percent() needs two reads on the same Process objects, so prime
+    all, wait, then read.
+
+    CPU is reported in the two conventions the UI needs, both computed here
+    so the app never re-derives them:
+      * cpu_pct           — psutil convention: 100% == one full core.
+      * cpu_percent_total — share of the WHOLE machine (cpu_pct / n_cpu);
+                            202.1% on 20 cores -> 10.1%. This is what the
+                            UI shows as the main figure.
+      * cpu_cores         — core-equivalents == cpu_pct / 100.
     """
     attrs = ["pid", "ppid", "username", "name", "cmdline",
              "memory_info", "memory_percent", "create_time"]
@@ -310,6 +319,7 @@ def _top_procs(limit=10):
             continue
     time.sleep(0.25)
     now = time.time()
+    ncpu = psutil.cpu_count() or 1
     out = []
     for proc in procs:
         try:
@@ -318,13 +328,16 @@ def _top_procs(limit=10):
                 continue  # kernel thread / zombie: no cmdline, not a real workload process
             rss = info["memory_info"].rss if info.get("memory_info") else 0
             cmdline = " ".join(info["cmdline"])
+            cpu_pct = round(proc.cpu_percent(), 1)
             out.append({
                 "pid": info["pid"],
                 "ppid": info.get("ppid"),
                 "user": info.get("username"),
                 "name": info.get("name") or "?",
                 "cmdline": cmdline,
-                "cpu_pct": round(proc.cpu_percent(), 1),
+                "cpu_pct": cpu_pct,
+                "cpu_percent_total": round(cpu_pct / ncpu, 2),
+                "cpu_cores": round(cpu_pct / 100.0, 2),
                 "mem_pct": round(info.get("memory_percent") or 0.0, 1),
                 "rss_mb": round(rss / 1e6, 1),
                 "mem_gb": _gb(rss),
@@ -600,12 +613,39 @@ def _router_models():
     return out
 
 
+def _llama_server_alive():
+    """True when at least one local llama.cpp server process is alive.
+
+    Ground truth for "is a locally served model really loaded": llama-swap
+    keeps reporting `status: loaded` after a crash or an unload that did not
+    complete, so the router list alone can be stale.
+    """
+    for proc in psutil.process_iter(["name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if "llama-server" in name or "llama_server" in name:
+            return True
+    return False
+
+
 def _get_model_status():
-    """App contract: {\"models\": [{alias, loaded, status}]} (status loaded|unloaded)."""
+    """App contract: {\"models\": [{alias, loaded, status}]} (status loaded|unloaded).
+
+    Read live every call — no cache. A locally served alias is reported
+    loaded only when the router says so AND a llama.cpp server process is
+    actually alive; a stale router row for a dead process is reported as
+    unloaded. Peer aliases (e.g. `basalt/<alias>`) are served elsewhere, so
+    their router/Basalt verdict stands.
+    """
+    local_engine_alive = _llama_server_alive()
     result = []
     for item in _router_models():
         alias = item["alias"]
         loaded = item["status"] == "loaded"
+        if loaded and "/" not in alias and not local_engine_alive:
+            loaded = False  # router row is stale: the process is gone
         result.append({
             "alias": alias,
             "loaded": loaded,

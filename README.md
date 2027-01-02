@@ -51,9 +51,9 @@ systemctl --user enable --now sparkpulse-status
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/status.json` | instant telemetry: cpu (per-core, freq, temp), gpu (util, temp, power, clock, VRAM), memory (unified = system RAM, with a reconciling breakdown) / swap, network, disk, system info, loaded model, top-10 processes **by system memory (PSS)** (pid, ppid, user, cpu/mem %, RSS, PSS, elapsed, full cmdline), uptime |
+| GET | `/status.json` | instant telemetry: cpu (per-core, freq, temp), gpu (util, temp, power, clock, VRAM), memory (unified = system RAM, with a reconciling breakdown) / swap, network, disk, system info, loaded model, top-10 processes **by system memory (PSS)** (pid, ppid, user, cpu % (`cpu_pct` core convention + normalized `cpu_percent_total` / `cpu_cores`), mem %, RSS, PSS, elapsed, full cmdline), uptime |
 | GET | `/api/history?range=5m\|15m\|1h\|6h\|24h` | time series on a **fixed window**: response carries `start`/`end`; raw 1 s samples for short ranges, peak-preserving min–max buckets for long ones. In-memory 1 s ring (1 h) + persisted 1-minute rollups (24 h, `history_minutes.json`, gitignored) |
-| GET | `/api/models` | router models (incl. `basalt/*` peers) with loaded state |
+| GET | `/api/models` | router models (incl. `basalt/*` peers) with loaded state; read **live** every call — a locally served alias is `loaded` only if the router says so **and** a llama.cpp server process is alive (stale router rows are reported unloaded) |
 | POST | `/api/commands` | `{"action":"switch_model","model":"<alias>"}` |
 | POST | `/api/chat` | `{"model":"<alias>","messages":[...],"max_tokens":N?}` → OpenAI-shaped router response |
 | POST | `/api/chat/stream` | same, SSE streaming passthrough |
