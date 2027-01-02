@@ -429,7 +429,21 @@ def _capabilities():
     }
 
 
+# psutil's process_iter cache and the /proc reads behind it are not safe to
+# run concurrently: with the 1 s history thread and the request threads both
+# building a payload, the process list intermittently came back empty or with
+# zero memory for every process (the app then showed a meaningless, alphabet-
+# ical top-10). One lock serialises payload construction; builds are ~0.5 s.
+_payload_lock = threading.Lock()
+
+
 def build_payload():
+    """Serialise payload construction (see ``_payload_lock``)."""
+    with _payload_lock:
+        return _build_payload()
+
+
+def _build_payload():
     gpu = _nvidia_gpu_row() or {}
     vm = psutil.virtual_memory()
     gpu_apps = _gpu_apps()
