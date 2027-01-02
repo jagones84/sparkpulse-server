@@ -417,11 +417,13 @@ def _capabilities():
 
     ``process_gpu`` is False: on GB10 ``nvidia-smi pmon`` reports the per-process
     SM column as ``-`` (the driver does not expose per-process GPU utilisation),
-    so the app must not offer a GPU% sort here. Every other flag is True.
+    so the app must not offer a GPU% sort here. ``process_vram`` is True: the
+    DGX does expose per-process VRAM (nvidia-smi compute-apps). Every other flag
+    is True.
     """
     return {
         "unified_memory": True,
-        "vram_reconciliation": True,
+        "process_vram": True,
         "model_router": True,
         "process_pss": True,
         "cpu_temp": _cpu_temp_c() is not None,
