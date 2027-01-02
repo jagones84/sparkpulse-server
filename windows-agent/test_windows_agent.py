@@ -37,7 +37,7 @@ class HelpersTest(unittest.TestCase):
     def test_capabilities_exact(self):
         self.assertEqual(wa.capabilities(), {
             "unified_memory": False,
-            "vram_reconciliation": False,
+            "process_vram": False,
             "model_router": False,
             "process_pss": False,
             "cpu_temp": False,
@@ -45,6 +45,8 @@ class HelpersTest(unittest.TestCase):
         })
         # A driver without pmon support must announce the GPU column absent.
         self.assertFalse(wa.capabilities(process_gpu=False)["process_gpu"])
+        # Per-process VRAM is announced only when the measured source reconciles.
+        self.assertTrue(wa.capabilities(process_vram=True)["process_vram"])
 
 
 class CpuBlockTest(unittest.TestCase):
@@ -227,6 +229,67 @@ class NvidiaParseTest(unittest.TestCase):
         self.assertEqual(apps[0]["pid"], 73128)
         self.assertIsNone(apps[0]["vram_mib"])
         self.assertEqual(apps[1]["vram_mib"], 512.0)
+
+
+class GpuProcessMemoryTest(unittest.TestCase):
+    """Win32 GPU performance counters -> per-process dedicated VRAM."""
+
+    ADAPTERS = [
+        {"Name": "luid_0x00000000_0x0000000A_phys_0", "DedicatedUsage": 0},
+        {"Name": "luid_0x00000004_0xABCDEF01_phys_0", "DedicatedUsage": 12785307648},
+    ]
+    PROCS = [
+        {"Name": "pid_1234_luid_0x00000004_0xABCDEF01_phys_0", "LocalUsage": 10245918720},
+        {"Name": "pid_5678_luid_0x00000004_0xABCDEF01_phys_0", "LocalUsage": 204021760},
+        {"Name": "pid_1234_luid_0x00000000_0x0000000A_phys_0", "LocalUsage": 999},
+        {"Name": "pid_9012_luid_0x00000004_0xABCDEF01_phys_0", "LocalUsage": 90202112},
+        {"Name": "bogus", "LocalUsage": 5},
+    ]
+
+    def test_uses_the_discrete_adapter_and_local_usage(self):
+        by_pid, device = wa.parse_process_local_usage(self.PROCS, self.ADAPTERS)
+        self.assertEqual(device, 12785307648)
+        # The game dominates; the wrong-adapter instance of the same pid is ignored.
+        self.assertEqual(by_pid[1234], 9771.3)
+        self.assertEqual(by_pid[5678], 194.6)
+        self.assertEqual(by_pid[9012], 86.0)
+        self.assertNotIn(0, by_pid)
+
+    def test_sums_every_instance_of_a_pid_on_the_chosen_adapter(self):
+        # dxgkrnl can publish more than one instance per (pid, adapter): all of
+        # them are summed, instances of another physical adapter are not.
+        procs = [
+            {"Name": "pid_7_luid_0x00000004_0xABCDEF_phys_0", "LocalUsage": 1048576},
+            {"Name": "pid_7_luid_0x00000004_0xABCDEF_phys_0", "LocalUsage": 2097152},
+            {"Name": "pid_7_luid_0x00000004_0xABCDEF_phys_1", "LocalUsage": 88888888},
+        ]
+        adapters = [{"Name": "luid_0x00000004_0xABCDEF_phys_0", "DedicatedUsage": 1000000}]
+        by_pid, _ = wa.parse_process_local_usage(procs, adapters)
+        self.assertEqual(by_pid[7], 3.0)
+
+    def test_no_adapters_or_no_data(self):
+        self.assertEqual(wa.parse_process_local_usage(self.PROCS, []), ({}, 0))
+        self.assertEqual(wa.parse_process_local_usage(None, None), ({}, 0))
+        self.assertEqual(wa.parse_process_local_usage([None, "x"], self.ADAPTERS)[0], {})
+
+    def test_reconciles_only_when_the_sum_stays_within_the_device_total(self):
+        device = 100 * 1024 * 1024  # 100 MiB
+        self.assertTrue(wa.gpu_mem_reconciles({1: 60.0, 2: 39.0}, device))
+        self.assertFalse(wa.gpu_mem_reconciles({1: 90.0, 2: 40.0}, device))
+        self.assertFalse(wa.gpu_mem_reconciles({}, device))
+        self.assertFalse(wa.gpu_mem_reconciles({1: 1.0}, 0))
+
+    def test_vram_mib_reaches_the_process_metrics(self):
+        raw = [{"pid": 1, "ppid": 0, "name": "game.exe", "cmd": "game.exe",
+                "cd": 1000.0, "um": 0, "km": 0, "ws": 1024, "user": "u"},
+               {"pid": 2, "ppid": 0, "name": "other.exe", "cmd": "other.exe",
+                "cd": 1000.0, "um": 0, "km": 0, "ws": 1024, "user": "u"}]
+        procs, _ = wa.compute_process_metrics(
+            raw, {}, dt_s=1.0, logical_count=4, total_bytes=1024 ** 3, now_ts=1.0,
+            vram_mib_by_pid={1: 9742.9})
+        by_pid = {p["pid"]: p for p in procs}
+        self.assertEqual(by_pid[1]["vram_mib"], 9742.9)
+        self.assertIsNone(by_pid[2]["vram_mib"])
 
 
 class NetworkTest(unittest.TestCase):

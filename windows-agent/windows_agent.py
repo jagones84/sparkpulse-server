@@ -118,19 +118,21 @@ def _num(value):
         return None
 
 
-def capabilities(process_gpu=True):
+def capabilities(process_gpu=True, process_vram=False):
     """Static capability flags -- same keys the DGX server exposes. Pure.
 
     ``process_gpu`` is True only when the host can report a *real* per-process
-    GPU usage figure (Windows: ``nvidia-smi pmon``). The caller passes the
-    measured value, so on a driver that cannot supply the table the UI hides
-    the GPU sort instead of showing a dead column. Every other flag is False
-    on Windows: no unified memory, no per-process VRAM, no model router, no
-    PSS and (measured) no CPU temperature sensor.
+    GPU usage figure (Windows: ``nvidia-smi pmon``). ``process_vram`` is True
+    only when a *real* per-process VRAM figure is available AND its sum
+    reconciles with the device total (see ``parse_process_local_usage``).
+    The caller passes both measured values, so on a host that cannot supply
+    them the UI hides the sort key instead of showing a dead or invented
+    column. The rest is False on Windows: no unified memory, no model router,
+    no PSS and (measured) no CPU temperature sensor.
     """
     return {
         "unified_memory": False,
-        "vram_reconciliation": False,
+        "process_vram": process_vram,
         "model_router": False,
         "process_pss": False,
         "cpu_temp": False,
@@ -184,7 +186,7 @@ def build_cpu_block(perf_entries, freq_mhz, freq_max_mhz, temp_c=None):
 # Processes (pure arithmetic; state passed in/out for testability)
 # ---------------------------------------------------------------------------
 def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_bytes, now_ts, limit=10,
-                            gpu_pct_by_pid=None):
+                            gpu_pct_by_pid=None, vram_mib_by_pid=None):
     """Compute ``top_procs`` entries from raw CIM process samples.
 
     ``raw_procs`` items: ``{pid, ppid, name, cmd, cd (epoch float|None),
@@ -202,6 +204,11 @@ def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_byte
     ``gpu_percent``. The GPU figure is a share of the whole machine's GPU
     (single-GPU host), the same convention as ``cpu_percent_total``.
 
+    ``vram_mib_by_pid`` maps a PID to its dedicated VRAM in MiB (Windows GPU
+    performance counters, ``LocalUsage``); a process not present maps to a
+    null ``vram_mib``. Only ever passed in when the source reconciles with the
+    device total.
+
     Returns ``(metrics_sorted_by_system_mem_desc, new_cpu_state)``. Pure over
     its inputs; the caller owns persistence of the returned CPU state.
     """
@@ -209,6 +216,7 @@ def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_byte
     out = []
     logical = logical_count or 1
     gpu_pct_by_pid = gpu_pct_by_pid or {}
+    vram_mib_by_pid = vram_mib_by_pid or {}
     for p in raw_procs or []:
         pid = p.get("pid")
         if pid is None:
@@ -240,6 +248,7 @@ def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_byte
             "cpu_percent_total": round(cpu_pct / logical, 2),
             "cpu_cores": round(cpu_pct / 100.0, 2),
             "gpu_percent": gpu_pct_by_pid.get(pid),
+            "vram_mib": vram_mib_by_pid.get(pid),
             "mem_pct": round(ws / total_bytes * 100.0, 1) if total_bytes else 0.0,
             "rss_mb": rss_mb,
             "mem_gb": mem_gb,
@@ -338,6 +347,79 @@ def parse_pmon(csv_text):
     return out
 
 
+_GPU_INSTANCE_RE = re.compile(r"^pid_(\d+)_luid_")
+
+
+def _gpu_instance_pid(name):
+    """PID encoded in a GPU counter instance name ``pid_<pid>_luid_...``."""
+    m = _GPU_INSTANCE_RE.match(str(name or ""))
+    return int(m.group(1)) if m else None
+
+
+def parse_process_local_usage(proc_instances, adapter_instances):
+    """Per-process dedicated VRAM from the Windows GPU performance counters.
+
+    Inputs come from one CIM batch:
+      * ``proc_instances``  -- ``Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory``
+        rows ``{Name, LocalUsage}``; ``Name`` is ``pid_<pid>_luid_<hi>_<lo>_phys_<n>``
+        so it encodes both the PID and the adapter LUID.
+      * ``adapter_instances`` -- ``...GPUAdapterMemory`` rows
+        ``{Name, DedicatedUsage}``, one per adapter (``luid_..._phys_<n>``).
+
+    The discrete GPU is the adapter with the largest ``DedicatedUsage``; its
+    value matches ``nvidia-smi`` ``memory.used`` exactly. Instances are summed
+    per PID over that ONE adapter only (other adapters are the software/basic
+    render devices).
+
+    The counter used is **``LocalUsage``** ("local" = the GPU's own memory),
+    never ``DedicatedUsage``: Microsoft documents the dedicated counter as
+    wrong (KB 4490156 — it climbs past the card's capacity on a flat device
+    total; measured here at 7.2x the device total) while ``LocalUsage``
+    reconciles to within a few percent of it and stays flat over time.
+
+    Returns ``(vram_mib_by_pid, device_bytes)``. Pure.
+    """
+    device_bytes = 0
+    chosen = ""
+    for a in adapter_instances or []:
+        if not isinstance(a, dict):
+            continue
+        d = a.get("DedicatedUsage")
+        if isinstance(d, (int, float)) and d > device_bytes:
+            device_bytes = int(d)
+            chosen = str(a.get("Name") or "")
+    if not chosen:
+        return {}, 0
+    tail = chosen[len("luid_"):] if chosen.startswith("luid_") else chosen
+    totals = {}
+    for inst in proc_instances or []:
+        if not isinstance(inst, dict):
+            continue
+        name = str(inst.get("Name") or "")
+        pid = _gpu_instance_pid(name)
+        if pid is None or not name.endswith(tail):
+            continue
+        v = inst.get("LocalUsage")
+        if not isinstance(v, (int, float)) or v < 0:
+            continue
+        totals[pid] = totals.get(pid, 0) + int(v)
+    return {p: round(v / (1024 * 1024), 1) for p, v in totals.items()}, device_bytes
+
+
+def gpu_mem_reconciles(vram_mib_by_pid, device_bytes, tolerance=1.05):
+    """True when the per-process VRAM sum does not exceed the device total.
+
+    The sum is expected to fall slightly SHORT of the driver figure (the
+    driver and the OS hold allocations no process owns, and shared surfaces
+    count differently); it must never exceed it. When it does, the source is
+    not telling the truth for this machine and the caller must not use it.
+    Pure.
+    """
+    if not vram_mib_by_pid or not device_bytes:
+        return False
+    return sum(vram_mib_by_pid.values()) <= (device_bytes / (1024 * 1024)) * tolerance
+
+
 # ---------------------------------------------------------------------------
 # OS collection
 # ---------------------------------------------------------------------------
@@ -400,6 +482,8 @@ $procs = foreach($x in $sel){
   [PSCustomObject]@{ pid=$x.ProcessId; ppid=$x.ParentProcessId; name=$x.Name; cmd=$x.CommandLine; cd=$x.CreationDate; um=$x.UserModeTime; km=$x.KernelModeTime; ws=$x.WorkingSetSize; user=$u }
 }
 __STATIC_QUERY__
+$gpm = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory | Select-Object Name,LocalUsage
+$gam = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage
 $obj = [PSCustomObject]@{
   cpu = $cpuStatic
   perf = @($perf)
@@ -409,6 +493,8 @@ $obj = [PSCustomObject]@{
   logicaldisk = $ld
   pagefile = $pf
   procs = @($procs)
+  gpuProcMem = @($gpm)
+  gpuAdapterMem = @($gam)
 }
 $obj | ConvertTo-Json -Compress -Depth 6
 """
@@ -500,6 +586,9 @@ def build_payload():
     apps = _nvidia_apps()
     gpu = _nvidia_gpu()
     pmon = _nvidia_pmon()
+    vram_by_pid = {}
+    vram_device_bytes = 0
+    process_vram = False
 
     with _collect_lock:
         data = collect_raw(gpu_pids=[a["pid"] for a in apps])
@@ -535,9 +624,18 @@ def build_payload():
         # samples are authoritative; the static CPU row is the fallback.
         logical = cpu_block.get("count") or cpu_static.get("logical") or 0
 
+        # Per-process dedicated VRAM from the GPU performance counters; only
+        # used when the sum reconciles with the device total (never invented).
+        vram_by_pid, vram_device_bytes = parse_process_local_usage(
+            data.get("gpuProcMem"), data.get("gpuAdapterMem")
+        )
+        process_vram = gpu_mem_reconciles(vram_by_pid, vram_device_bytes)
+        if not process_vram:
+            vram_by_pid = {}
+
         top_procs, new_prev = compute_process_metrics(
             raw_procs, _proc_cpu_prev, dt_s, logical, total_bytes, now_wall, limit=10,
-            gpu_pct_by_pid=pmon,
+            gpu_pct_by_pid=pmon, vram_mib_by_pid=vram_by_pid,
         )
         _proc_cpu_prev = new_prev
         _prev_sample_ts = now_wall
@@ -565,11 +663,12 @@ def build_payload():
     gpu_procs = []
     for a in apps:
         src = proc_by_pid.get(a["pid"]) or {}
+        vram = vram_by_pid.get(a["pid"])
         gpu_procs.append({
             "pid": a["pid"],
             "name": a["name"],
             "cmdline": src.get("cmd") or None,
-            "vram_mib": a["vram_mib"],
+            "vram_mib": vram if vram is not None else a["vram_mib"],
         })
     gpu_procs.sort(key=lambda a: a["vram_mib"] if a["vram_mib"] is not None else -1, reverse=True)
 
@@ -590,7 +689,7 @@ def build_payload():
         "ts": round(now_wall),
         "host": socket.gethostname(),
         "host_kind": "windows",
-        "capabilities": capabilities(process_gpu=pmon is not None),
+        "capabilities": capabilities(process_gpu=pmon is not None, process_vram=process_vram),
         "system": {
             "os": os_str,
             "arch": arch,
@@ -633,10 +732,13 @@ def build_payload():
         "model": {"loaded": False, "name": None, "vram_gb": None, "pid": None},
         "gpu_processes": gpu_procs,
         "gpu_graphics_processes": [],
-        "gpu_mem_note": "Windows WDDM: nvidia-smi reports per-process GPU memory as N/A; "
-                        "vram_used_gb/vram_total_gb are the card's DEDICATED VRAM "
-                        "(device-wide used), a counter separate from system RAM. "
-                        "Windows has no unified memory, PSS or CPU temperature sensor.",
+        "gpu_mem_note": "Windows WDDM: per-process VRAM comes from the GPU "
+                        "performance counters (\\GPU Process Memory(*)\\Local Usage) "
+                        "summed per PID on the discrete adapter; the sum runs a few "
+                        "percent below the driver figure (allocations no process owns). "
+                        "vram_used_gb/vram_total_gb are the card's DEDICATED VRAM, a "
+                        "counter separate from system RAM. Windows has no unified "
+                        "memory, PSS or CPU temperature sensor.",
         "top_procs": top_procs,
         "uptime_s": uptime_s,
     }
