@@ -41,7 +41,10 @@ class HelpersTest(unittest.TestCase):
             "model_router": False,
             "process_pss": False,
             "cpu_temp": False,
+            "process_gpu": True,
         })
+        # A driver without pmon support must announce the GPU column absent.
+        self.assertFalse(wa.capabilities(process_gpu=False)["process_gpu"])
 
 
 class CpuBlockTest(unittest.TestCase):
@@ -148,6 +151,22 @@ class ProcessMetricsTest(unittest.TestCase):
             total_bytes=1024 ** 3, now_ts=1.0)
         self.assertEqual(set(new_prev), {1})
 
+    def test_gpu_percent_from_pmon_map(self):
+        raw = [self._raw(1, "a.exe", 1024, 0, 0),
+               self._raw(2, "b.exe", 2048, 0, 0)]
+        procs, _ = wa.compute_process_metrics(
+            raw, {}, dt_s=1.0, logical_count=4, total_bytes=1024 ** 3, now_ts=1.0,
+            gpu_pct_by_pid={1: 57.0})
+        by_pid = {p["pid"]: p for p in procs}
+        self.assertEqual(by_pid[1]["gpu_percent"], 57.0)
+        self.assertIsNone(by_pid[2]["gpu_percent"])  # no pmon row -> null, not 0
+
+    def test_gpu_percent_defaults_to_null(self):
+        raw = [self._raw(1, "a.exe", 1024, 0, 0)]
+        procs, _ = wa.compute_process_metrics(
+            raw, {}, dt_s=1.0, logical_count=2, total_bytes=1024 ** 3, now_ts=1.0)
+        self.assertIsNone(procs[0]["gpu_percent"])
+
 
 class ReconcileTest(unittest.TestCase):
     def test_reconcile_sums(self):
@@ -163,7 +182,7 @@ class ReconcileTest(unittest.TestCase):
 
 class NvidiaParseTest(unittest.TestCase):
     def test_gpu_row(self):
-        row = wa.parse_gpu_row("82, 60.56, 215.95, 2025, 10451, 2100, 22039")
+        row = wa.parse_gpu_row("82, 60.56, 215.95, 2025, 10451, 2100, 22039, 23028")
         self.assertEqual(row["util"], 82.0)
         self.assertEqual(row["temp"], 60.56)
         self.assertEqual(row["power_w"], 215.95)
@@ -172,14 +191,33 @@ class NvidiaParseTest(unittest.TestCase):
         self.assertEqual(row["mem_clock_mhz"], 10451.0)
         self.assertEqual(row["clock_max_mhz"], 2100.0)
         self.assertEqual(row["_mem_used_mib"], 22039.0)
+        self.assertEqual(row["_mem_total_mib"], 23028.0)
 
     def test_gpu_row_na(self):
-        row = wa.parse_gpu_row("N/A, N/A, N/A, N/A, N/A, N/A, N/A")
+        row = wa.parse_gpu_row("N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A")
         self.assertIsNone(row["util"])
         self.assertIsNone(row["_mem_used_mib"])
+        self.assertIsNone(row["_mem_total_mib"])
 
     def test_gpu_row_bad_field_count(self):
         self.assertIsNone(wa.parse_gpu_row("1, 2, 3"))
+        self.assertIsNone(wa.parse_gpu_row("1, 2, 3, 4, 5, 6, 7"))  # old 7-field form
+
+    def test_pmon_per_process_sm(self):
+        text = (
+            "# gpu        pid  type    sm   mem   enc   dec   jpg   ofa   command \n"
+            "# Idx          #   C/G     %     %     %     %     %     %   name \n"
+            "    0       2600   C+G    19     2     -     -     -     -   dwm.exe \n"
+            "    0      73128     C     -     -     -     -     -     -   llama-server.ex \n"
+            "    0     116532   C+G    57     6     -     -     -     -   TheInvincible-W \n"
+            "    0          -   C+G     -     -     -     -     -     -   -\n"
+        )
+        self.assertEqual(wa.parse_pmon(text), {2600: 19.0, 116532: 57.0})
+
+    def test_pmon_empty_and_headers_only(self):
+        self.assertEqual(wa.parse_pmon(""), {})
+        self.assertEqual(wa.parse_pmon(None), {})
+        self.assertEqual(wa.parse_pmon("# gpu pid type sm\n# Idx # C/G %\n"), {})
 
     def test_compute_apps_wddm_na(self):
         text = ("73128, F:\\REPOS\\llama.cpp\\llama-server.exe, [N/A]\n"

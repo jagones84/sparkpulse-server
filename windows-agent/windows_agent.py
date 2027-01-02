@@ -118,14 +118,23 @@ def _num(value):
         return None
 
 
-def capabilities():
-    """Static capability flags -- same keys the DGX server exposes. Pure."""
+def capabilities(process_gpu=True):
+    """Static capability flags -- same keys the DGX server exposes. Pure.
+
+    ``process_gpu`` is True only when the host can report a *real* per-process
+    GPU usage figure (Windows: ``nvidia-smi pmon``). The caller passes the
+    measured value, so on a driver that cannot supply the table the UI hides
+    the GPU sort instead of showing a dead column. Every other flag is False
+    on Windows: no unified memory, no per-process VRAM, no model router, no
+    PSS and (measured) no CPU temperature sensor.
+    """
     return {
         "unified_memory": False,
         "vram_reconciliation": False,
         "model_router": False,
         "process_pss": False,
         "cpu_temp": False,
+        "process_gpu": process_gpu,
     }
 
 
@@ -174,7 +183,8 @@ def build_cpu_block(perf_entries, freq_mhz, freq_max_mhz, temp_c=None):
 # ---------------------------------------------------------------------------
 # Processes (pure arithmetic; state passed in/out for testability)
 # ---------------------------------------------------------------------------
-def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_bytes, now_ts, limit=10):
+def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_bytes, now_ts, limit=10,
+                            gpu_pct_by_pid=None):
     """Compute ``top_procs`` entries from raw CIM process samples.
 
     ``raw_procs`` items: ``{pid, ppid, name, cmd, cd (epoch float|None),
@@ -187,12 +197,18 @@ def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_byte
       * ``cpu_percent_total`` -- share of the WHOLE machine (cpu_pct / logical).
       * ``cpu_cores``         -- core-equivalents == cpu_pct / 100.
 
+    ``gpu_pct_by_pid`` maps a PID to its real GPU (SM) utilisation in percent
+    (``nvidia-smi pmon``); a process not present maps to a null
+    ``gpu_percent``. The GPU figure is a share of the whole machine's GPU
+    (single-GPU host), the same convention as ``cpu_percent_total``.
+
     Returns ``(metrics_sorted_by_system_mem_desc, new_cpu_state)``. Pure over
     its inputs; the caller owns persistence of the returned CPU state.
     """
     new_prev = {}
     out = []
     logical = logical_count or 1
+    gpu_pct_by_pid = gpu_pct_by_pid or {}
     for p in raw_procs or []:
         pid = p.get("pid")
         if pid is None:
@@ -223,6 +239,7 @@ def compute_process_metrics(raw_procs, cpu_prev, dt_s, logical_count, total_byte
             "cpu_pct": cpu_pct,
             "cpu_percent_total": round(cpu_pct / logical, 2),
             "cpu_cores": round(cpu_pct / 100.0, 2),
+            "gpu_percent": gpu_pct_by_pid.get(pid),
             "mem_pct": round(ws / total_bytes * 100.0, 1) if total_bytes else 0.0,
             "rss_mb": rss_mb,
             "mem_gb": mem_gb,
@@ -247,14 +264,16 @@ def reconcile_memory(used_gb, procs_sum_gb):
 def parse_gpu_row(csv_text):
     """Parse one ``--query-gpu`` row into the ``gpu`` block. Pure.
 
-    Field order: util,temp,power,clock_gr,clock_mem,clock_max,mem_used.
-    ``total_w`` is null on Windows (no equivalent), VRAM total is not part of
-    the contract. Any unreadable field is null.
+    Field order: util,temp,power,clock_gr,clock_mem,clock_max,mem_used,mem_total.
+    ``total_w`` is null on Windows (no equivalent). ``mem_total`` is the card's
+    dedicated VRAM capacity (the 3090 Ti reports ~23028 MiB), needed so the app
+    can show VRAM used/total as a counter separate from system RAM. Any
+    unreadable field is null.
     """
     parts = [p.strip() for p in (csv_text or "").strip().split(",")]
-    if len(parts) != 7:
+    if len(parts) != 8:
         return None
-    util, temp, power, clock_gr, clock_mem, clock_max, mem_used = parts
+    util, temp, power, clock_gr, clock_mem, clock_max, mem_used, mem_total = parts
     return {
         "util": _num(util),
         "temp": _num(temp),
@@ -264,6 +283,7 @@ def parse_gpu_row(csv_text):
         "mem_clock_mhz": _num(clock_mem),
         "clock_max_mhz": _num(clock_max),
         "_mem_used_mib": _num(mem_used),
+        "_mem_total_mib": _num(mem_total),
     }
 
 
@@ -285,6 +305,37 @@ def parse_gpu_apps(csv_text):
             continue
         apps.append({"pid": pid, "name": name, "vram_mib": _num(mib_s)})
     return apps
+
+
+def parse_pmon(csv_text):
+    """Parse ``nvidia-smi pmon -c 1`` into ``{pid: sm_percent}``. Pure.
+
+    Layout (whitespace-separated): ``gpu  pid  type  sm  mem  enc  dec  jpg
+    ofa  command``. Header lines start with ``#``. A ``-`` in the pid or sm
+    column means "not reported" (unused process, or a driver that does not
+    expose SM utilisation per process) and the row is skipped. On a single-GPU
+    host the returned SM utilisation is also the share of the whole machine.
+    """
+    out = {}
+    for line in (csv_text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        pid_s, sm_s = parts[1], parts[3]
+        if pid_s == "-" or sm_s == "-":
+            continue
+        try:
+            pid = int(pid_s)
+        except ValueError:
+            continue
+        sm = _num(sm_s)
+        if sm is None:
+            continue
+        out[pid] = sm
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -398,7 +449,7 @@ def collect_raw(gpu_pids=None):
 def _nvidia_gpu():
     out = _run([
         _NVIDIA_SMI if os.path.exists(_NVIDIA_SMI) else "nvidia-smi",
-        "--query-gpu=utilization.gpu,temperature.gpu,power.draw,clocks.gr,clocks.mem,clocks.max.gr,memory.used",
+        "--query-gpu=utilization.gpu,temperature.gpu,power.draw,clocks.gr,clocks.mem,clocks.max.gr,memory.used,memory.total",
         "--format=csv,noheader,nounits",
     ], timeout=5)
     return parse_gpu_row(out) if out else None
@@ -411,6 +462,22 @@ def _nvidia_apps():
         "--format=csv,noheader,nounits",
     ], timeout=5)
     return parse_gpu_apps(out) if out else []
+
+
+def _nvidia_pmon():
+    """Per-process GPU (SM) utilisation from ``nvidia-smi pmon -c 1``.
+
+    Returns ``{pid: sm_percent}`` on success (possibly empty when no process
+    currently uses the GPU), or ``None`` when the command fails so the caller
+    can declare the GPU% column genuinely unavailable on this driver.
+    """
+    out = _run([
+        _NVIDIA_SMI if os.path.exists(_NVIDIA_SMI) else "nvidia-smi",
+        "pmon", "-c", "1",
+    ], timeout=6)
+    if out is None:
+        return None
+    return parse_pmon(out)
 
 
 def _sum_network(net_rows):
@@ -432,6 +499,7 @@ def build_payload():
 
     apps = _nvidia_apps()
     gpu = _nvidia_gpu()
+    pmon = _nvidia_pmon()
 
     with _collect_lock:
         data = collect_raw(gpu_pids=[a["pid"] for a in apps])
@@ -468,7 +536,8 @@ def build_payload():
         logical = cpu_block.get("count") or cpu_static.get("logical") or 0
 
         top_procs, new_prev = compute_process_metrics(
-            raw_procs, _proc_cpu_prev, dt_s, logical, total_bytes, now_wall, limit=10
+            raw_procs, _proc_cpu_prev, dt_s, logical, total_bytes, now_wall, limit=10,
+            gpu_pct_by_pid=pmon,
         )
         _proc_cpu_prev = new_prev
         _prev_sample_ts = now_wall
@@ -511,14 +580,17 @@ def build_payload():
     arch = mem.get("arch") or os.environ.get("PROCESSOR_ARCHITECTURE")
 
     vram_used_gb = None
+    vram_total_gb = None
     if gpu and gpu.get("_mem_used_mib") is not None:
         vram_used_gb = round(gpu["_mem_used_mib"] / 1024.0, 2)
+    if gpu and gpu.get("_mem_total_mib") is not None:
+        vram_total_gb = round(gpu["_mem_total_mib"] / 1024.0, 2)
 
     return {
         "ts": round(now_wall),
         "host": socket.gethostname(),
         "host_kind": "windows",
-        "capabilities": capabilities(),
+        "capabilities": capabilities(process_gpu=pmon is not None),
         "system": {
             "os": os_str,
             "arch": arch,
@@ -546,6 +618,7 @@ def build_payload():
             "system_other_gb": other_gb,
             "system_reconcile_tolerance_gb": 1.0,
             "vram_used_gb": vram_used_gb,
+            "vram_total_gb": vram_total_gb,
             "swap_used_gb": round(swap_used_mb / 1024.0, 2) if isinstance(swap_used_mb, (int, float)) else None,
             "swap_total_gb": round(swap_total_mb / 1024.0, 2) if isinstance(swap_total_mb, (int, float)) else None,
         },
@@ -561,7 +634,8 @@ def build_payload():
         "gpu_processes": gpu_procs,
         "gpu_graphics_processes": [],
         "gpu_mem_note": "Windows WDDM: nvidia-smi reports per-process GPU memory as N/A; "
-                        "vram_used_gb is the driver's device-wide memory.used. "
+                        "vram_used_gb/vram_total_gb are the card's DEDICATED VRAM "
+                        "(device-wide used), a counter separate from system RAM. "
                         "Windows has no unified memory, PSS or CPU temperature sensor.",
         "top_procs": top_procs,
         "uptime_s": uptime_s,
