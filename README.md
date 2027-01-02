@@ -58,6 +58,14 @@ systemctl --user enable --now sparkpulse-status
 | POST | `/api/chat` | `{"model":"<alias>","messages":[...],"max_tokens":N?}` → OpenAI-shaped router response |
 | POST | `/api/chat/stream` | same, SSE streaming passthrough |
 
+`/status.json` also carries a `capabilities` block the app uses to degrade
+honestly per host: `{"unified_memory": true, "vram_reconciliation": true,
+"model_router": true, "process_pss": true, "cpu_temp": <true when a sensor is
+readable>, "process_gpu": false}`. `process_gpu` is false on GB10 because
+`nvidia-smi pmon` reports the per-process SM column as `-` (the driver does not
+expose per-process GPU utilisation), so the app does not offer a GPU% sort
+here; it does where a host actually reports the figure (the Windows agent).
+
 ## Memory accounting
 
 On GB10 the system RAM **is** the unified memory, so `unified_*` and

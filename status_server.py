@@ -411,6 +411,24 @@ def _gpu_graphics_processes(gpu_apps):
     return out
 
 
+def _capabilities():
+    """What this host (DGX) can actually report. Mirrors the Windows agent's
+    block so the shared app UI degrades honestly on either host.
+
+    ``process_gpu`` is False: on GB10 ``nvidia-smi pmon`` reports the per-process
+    SM column as ``-`` (the driver does not expose per-process GPU utilisation),
+    so the app must not offer a GPU% sort here. Every other flag is True.
+    """
+    return {
+        "unified_memory": True,
+        "vram_reconciliation": True,
+        "model_router": True,
+        "process_pss": True,
+        "cpu_temp": _cpu_temp_c() is not None,
+        "process_gpu": False,
+    }
+
+
 def build_payload():
     gpu = _nvidia_gpu_row() or {}
     vm = psutil.virtual_memory()
@@ -448,6 +466,7 @@ def build_payload():
     return {
         "ts": round(time.time()),
         "host": socket.gethostname(),
+        "capabilities": _capabilities(),
         "system": {
             "os": f"{os.uname().sysname} {os.uname().release}",
             "arch": os.uname().machine,
